@@ -11,7 +11,8 @@ import { generate, type GenerateResult } from "./generate.js";
 import { doctor, type DoctorCheck, type DoctorResult } from "./doctor.js";
 import { CURRENT, DiffSourceError, diff, formatMarkdown, formatText } from "./diff.js";
 import { ManifestError, ManifestFileError, manifest } from "./manifests.js";
-import { context, eventCode, EventFileError, parseEvent, type ContextResult } from "./context.js";
+import { context, eventCode, EventFileError, parseEvent, readEventFile, type ContextResult } from "./context.js";
+import type { LanguageUse } from "./languages/detect.js";
 import { init, inspect, type InitAdvice, inspectRelease, list, scanSummary, type InspectResult, type ListEntry, type ReleaseInspectResult, type ScanSummary } from "./project.js";
 import { describeThrowSummary, notableSkips } from "./throws.js";
 import { RegistryError } from "./registry.js";
@@ -66,6 +67,7 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
   let exitCode: number = EXIT.ok;
   clearWorkspaceCache();
   const program = new Command();
+  const jsonRequested = argv.includes("--json");
   program
     .name("callsign")
     .description("Automatic, persistent error identifiers for humans and agents.")
@@ -73,7 +75,8 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
     .option("--cwd <dir>", "project root", ".")
     .showHelpAfterError()
     .exitOverride()
-    .configureOutput({ writeOut: (t) => io.out(t), writeErr: (t) => io.err(t) });
+    // With --json, stdout is the contract: a usage error is reported as the JSON envelope, not as text on stderr.
+    .configureOutput({ writeOut: (t) => io.out(t), writeErr: (t) => (jsonRequested ? undefined : io.err(t)) });
 
   const root = () => resolvePath(program.opts<{ cwd: string }>().cwd);
   /**
@@ -125,6 +128,7 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
         } else {
           io.out("Callsign\n");
           io.out(r.configCreated ? `Created ${r.configPath} (namespace ${r.namespace})` : `Using existing ${r.configPath}`);
+          printLanguages(io, r.languages);
           printSummary(io, r.summary);
           printAdvice(io, r.advice);
           io.out("\nRun `callsign generate --dry-run` to preview changes, then `callsign generate` to apply them.");
@@ -219,7 +223,7 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
           const r = await planAnnotations(loaded, existing);
           writePlan(loaded, opts.file, r.plan);
           const counts = { entries: r.plan.entries.length, pending: r.plan.entries.filter((e) => e.decision === "pending").length, accepted: r.plan.entries.filter((e) => e.decision === "accept").length, rejected: r.plan.entries.filter((e) => e.decision === "reject").length };
-          if (opts.json) emitJson(io, "annotate", true, { mode: "plan", file: opts.file, ...counts, skippedExperimental: r.skippedExperimental, alreadyMarked: r.alreadyMarked });
+          if (opts.json) emitJson(io, "annotate", true, { mode: "plan", file: opts.file, ...counts, skippedExperimental: r.skippedExperimental, skippedUnsupported: r.skippedUnsupported, alreadyMarked: r.alreadyMarked });
           else {
             io.out(`Wrote ${opts.file}: ${counts.entries} entries (${counts.pending} to review, ${counts.accepted} accepted, ${counts.rejected} rejected). No source changed.`);
             io.out('Review each entry: set "decision" to "accept" or "reject" (and edit "label"), then run `callsign annotate --apply`.');
@@ -428,12 +432,14 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
       guard("context", async (rawCode: string | undefined, opts: { event?: string; release?: string; lines: string; json?: boolean }) => {
         const radius = Number(opts.lines);
         if (!Number.isInteger(radius) || radius < 0 || radius > 200) throw new ConfigError("--lines must be a whole number from 0 to 200");
-        const event = opts.event === undefined ? undefined : parseEvent(readFileSync(opts.event === "-" ? 0 : resolvePath(root(), opts.event), "utf8"));
+        const event = opts.event === undefined ? undefined : parseEvent(readEventFile(opts.event === "-" ? 0 : resolvePath(root(), opts.event)));
         const fail = (type: string, message: string) => {
           if (opts.json) emitJson(io, "context", false, { error: { type, message } });
           else io.err(message);
           return EXIT.failed;
         };
+        // An empty identifier argument is a bad argument, not a missing code: do not blame the event for it.
+        if (rawCode !== undefined && rawCode.trim() === "") return fail("invalid-identifier", "The identifier argument is empty (expected a code such as APP-8F29C2A1)");
         const code = (rawCode ?? (event ? eventCode(event) : null) ?? "").trim().toUpperCase();
         if (code === "") {
           return fail("no-code", event ? "The event has no callsign.code tag, so it did not come from a registered error. Read its stack trace instead." : "Give a code or an --event file.");
@@ -586,6 +592,12 @@ export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
     await program.parseAsync(argv, { from: "user" });
   } catch (err) {
     if (err instanceof CommanderError) {
+      // A usage error (missing argument, unknown option) under --json is still exit 2, with the JSON envelope.
+      if (jsonRequested && err.exitCode !== 0 && err.code !== "commander.version") {
+        const command = argv.find((a) => program.commands.some((c) => c.name() === a)) ?? "callsign";
+        emitJson(io, command, false, { error: { type: "usage", message: err.message.replace(/^error: /, ""), details: [] } });
+        return EXIT.error;
+      }
       return err.code === "commander.helpDisplayed" || err.code === "commander.version" || err.exitCode === 0
         ? EXIT.ok
         : EXIT.error;
@@ -627,6 +639,15 @@ function printSetup(io: Io, r: SetupResult): void {
     io.out("Run `callsign doctor` for the full list.");
   }
   io.out("\nReview the changes with git diff, then commit callsign.config.json, .callsign/errors.json and the source changes together.");
+}
+
+function printLanguages(io: Io, languages: LanguageUse[]): void {
+  if (languages.length === 0) return;
+  io.out("\nLanguages:");
+  for (const l of languages) {
+    const support = l.support === "native" ? "errors get codes" : "callsign:failure marks";
+    io.out(`  ${l.included ? "✓" : "-"} ${l.name}: ${l.files} file${l.files === 1 ? "" : "s"}, ${support}${l.included ? "" : ` (not covered: ${l.reason})`}`);
+  }
 }
 
 function printAdvice(io: Io, a: InitAdvice): void {
@@ -789,7 +810,7 @@ function printGenerate(io: Io, r: GenerateResult): void {
     io.out(`  ~ ${c.code}${c.provisional ? " (provisional)" : ""}  ${describe(c)} (carried the retired code ${c.from}, ${r.dryRun ? "would get" : "given"} a new identifier)`);
   }
   for (const s of r.reused) {
-    io.out(`Retired code ${s.code} is used at ${describe(s)} for a different error. Run \`callsign generate --fix-reused\` to give it a new identifier.`);
+    io.out(`Retired code ${s.code} is used at ${describe(s)} for a different error. Run \`callsign generate --fix-reused\` to give it a new identifier.${s.reason ? ` Could not rewrite it: ${s.reason}` : ""}`);
   }
   for (const c of r.recoded) {
     io.out(`  ~ ${c.code}${c.provisional ? " (provisional)" : ""}  ${describe(c)} (copy of ${c.from}, ${r.dryRun ? "would get" : "given"} a new identifier)`);

@@ -1,6 +1,6 @@
 import { exposureReport } from "./exposure.js";
 import { summarizeThrows, type ThrowSummary } from "./throws.js";
-import { changedFiles } from "./changed.js";
+import { changedFiles, type ChangedFiles } from "./changed.js";
 import { BaselineError, baselinePath, compareBaseline, readBaseline } from "./baseline.js";
 import { CONFIG_FILE, type Enforcement, type LoadedConfig } from "./config.js";
 import { fixHint, type FixHint } from "./hints.js";
@@ -8,7 +8,7 @@ import { compareWithBase, findReuses, readBaseRegistry, retiredHistory } from ".
 import { emptyRegistry, findDuplicates, readRegistry, reconcile, registryPath, type Registry, type RegistryChange } from "./registry.js";
 import { scanProject, type AmbiguousSite, type ErrorSite, type ScanResult } from "./scan.js";
 import { splitSites } from "./sites.js";
-import { compareSites, toPosix } from "./util.js";
+import { compareSites, normalizeRelPosix } from "./util.js";
 
 export type CheckIssueType =
   | "parse-error"
@@ -94,6 +94,8 @@ export interface CheckOptions {
   base?: string;
   /** Do not report `identifier-changed` (for a deliberate replacement). */
   allowIdentifierChanges?: boolean;
+  /** With `changed`: the answer already computed for this project (a workspace asks git once per repository). */
+  changedResult?: ChangedFiles;
 }
 
 /** Issue types that make the whole result unreliable, so `--changed` always reports them. */
@@ -139,16 +141,16 @@ export async function checkProject(
   issues.push(...integrityIssues);
 
   if (loaded.config.exposure === "strict") {
-    for (const f of (await exposureReport(loaded)).findings) {
+    for (const f of (await exposureReport(loaded, { registry })).findings) {
       if (f.severity !== "violation") continue;
       const stale = f.references.filter((r) => r.kind === "retired").map((r) => r.code).join(", ");
       issues.push({ type: "stale-code-reference", file: f.file, line: f.line, code: f.code ?? undefined, symbol: f.symbol, message: `This failure's function shows its older, retired code ${stale} and not its current code ${f.code}` });
     }
   }
 
-  const registryFile = toPosix(loaded.config.registry).replace(/^\.\//, "");
-  const baselineFile = toPosix(loaded.config.baseline).replace(/^\.\//, "");
-  const { reported, scope } = options.changed === undefined ? { reported: issues, scope: FULL } : limitToChanged(loaded, issues, options.changed, registryFile);
+  const registryFile = normalizeRelPosix(loaded.config.registry);
+  const baselineFile = normalizeRelPosix(loaded.config.baseline);
+  const { reported, scope } = options.changed === undefined ? { reported: issues, scope: FULL } : limitToChanged(loaded, issues, options.changed, registryFile, options.changedResult);
 
   const withFixes = reported.map((i) => ({ ...i, fix: fixHint(i, { registryFile, baselineFile, base: options.base }) }));
   const result: CheckResult = {
@@ -326,8 +328,9 @@ function limitToChanged(
   issues: Issue[],
   changedOption: string | true,
   registryFile: string,
+  known?: ChangedFiles,
 ): { reported: Issue[]; scope: CheckScope } {
-  const changed = changedFiles(loaded.root, changedOption === true ? undefined : changedOption);
+  const changed = known ?? changedFiles(loaded.root, changedOption === true ? undefined : changedOption);
   if (!changed.ok) return { reported: issues, scope: { mode: "full", base: changed.base, fallbackReason: changed.reason } };
   if (changed.files.includes(CONFIG_FILE)) {
     // Changing include/exclude or the namespace can affect any file.
