@@ -1,7 +1,8 @@
 import { parse } from "@babel/parser";
 import { ancestorsAt, collectMarks } from "./failure-marks.js";
 import { summarizeThrows, type ThrowSummary } from "./throws.js";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { atomicWrite } from "./atomic-write.js";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { isInsideRoot, isSymlink } from "./boundary.js";
 import { RUNTIME_MODULE, type LoadedConfig } from "./config.js";
@@ -10,7 +11,7 @@ import type { ErrorIndex } from "./errors.js";
 import { findReuses, retiredHistory } from "./integrity.js";
 import { mintCode, randomHex, type IdSource } from "./ids.js";
 import { findDuplicates, readRegistry, reconcile, RegistryError, registryPath, serializeRegistry, writeRegistry, type RegistryChange } from "./registry.js";
-import { pluginsFor, scanProject, scanSource, type AmbiguousSite, type ErrorSite, type FileScan, type ScanProblem } from "./scan.js";
+import { pluginsFor, scanProject, scanSource, type AmbiguousSite, type ErrorSite, type FileScan, type ScanProblem, type ScanResult } from "./scan.js";
 import { splitSites, viewSite, type SiteView } from "./sites.js";
 import { groupBy } from "./util.js";
 import { languageOf } from "./languages/catalog.js";
@@ -75,27 +76,43 @@ export interface GenerateResult {
 
 // ---------------------------------------------------------------- import style
 
-function findPackageType(root: string, file: string): "module" | "commonjs" {
-  let dir = dirname(join(root, file));
+/**
+ * Per-directory caches for package.json lookups: every file in a directory lives in the same
+ * package, so scanning thousands of files must not re-walk the directory tree for each one.
+ */
+interface PackageCaches {
+  types: Map<string, "module" | "commonjs">;
+  runtimeModules: Map<string, string>;
+}
+
+function findPackageType(root: string, file: string, cache: Map<string, "module" | "commonjs">): "module" | "commonjs" {
+  const start = dirname(join(root, file));
+  const cached = cache.get(start);
+  if (cached !== undefined) return cached;
+  let result: "module" | "commonjs" = "commonjs";
+  let dir = start;
   const top = resolvePath(root);
   for (;;) {
     const pkg = join(dir, "package.json");
     if (existsSync(pkg)) {
       try {
-        return JSON.parse(readFileSync(pkg, "utf8")).type === "module" ? "module" : "commonjs";
+        result = JSON.parse(readFileSync(pkg, "utf8")).type === "module" ? "module" : "commonjs";
       } catch {
-        return "commonjs";
+        result = "commonjs";
       }
+      break;
     }
-    if (resolvePath(dir) === top || dirname(dir) === dir) return "commonjs";
+    if (resolvePath(dir) === top || dirname(dir) === dir) break;
     dir = dirname(dir);
   }
+  cache.set(start, result);
+  return result;
 }
 
-function moduleStyle(root: string, fs: FileScan): "esm" | "cjs" {
+function moduleStyle(root: string, fs: FileScan, caches: PackageCaches): "esm" | "cjs" {
   if (fs.moduleKind !== "unknown") return fs.moduleKind;
   if (/\.(ts|tsx)$/.test(fs.file)) return "esm";
-  return findPackageType(root, fs.file) === "module" ? "esm" : "cjs";
+  return findPackageType(root, fs.file, caches.types) === "module" ? "esm" : "cjs";
 }
 
 /**
@@ -104,22 +121,31 @@ function moduleStyle(root: string, fs: FileScan): "esm" | "cjs" {
  * Both `identify`s are the same to Callsign, so a project can change the import later without any
  * code changing.
  */
-function runtimeModuleFor(root: string, file: string): string {
+function runtimeModuleFor(root: string, file: string, cache: Map<string, string>): string {
+  const start = dirname(join(root, file));
+  const cached = cache.get(start);
+  if (cached !== undefined) return cached;
   // Every package.json from the file's package up to the project root counts (`next` may be declared
   // in apps/web/package.json while the single config sits at the monorepo root).
   const top = resolvePath(root);
-  for (let dir = dirname(join(root, file)); ; dir = dirname(dir)) {
+  let result = RUNTIME_MODULE;
+  for (let dir = start; ; dir = dirname(dir)) {
     try {
       const path = join(dir, "package.json");
       if (existsSync(path)) {
         const pkg = JSON.parse(readFileSync(path, "utf8")) as Record<string, Record<string, string> | undefined>;
-        if (["dependencies", "devDependencies", "peerDependencies"].some((f) => pkg[f]?.next !== undefined)) return `${RUNTIME_MODULE}/next`;
+        if (["dependencies", "devDependencies", "peerDependencies"].some((f) => pkg[f]?.next !== undefined)) {
+          result = `${RUNTIME_MODULE}/next`;
+          break;
+        }
       }
     } catch {
       // An unreadable package.json says nothing about `next`.
     }
-    if (resolvePath(dir) === top || dirname(dir) === dir) return RUNTIME_MODULE;
+    if (resolvePath(dir) === top || dirname(dir) === dir) break;
   }
+  cache.set(start, result);
+  return result;
 }
 
 function importStatement(style: "esm" | "cjs", local: string, module: string): string {
@@ -254,7 +280,7 @@ function shownCodeRanges(file: string, source: string, markStart: number, code: 
  * `recodable` copies (keeping their quotes), and add the import if needed.
  * Edits are applied from the end of the file backwards so offsets stay valid.
  */
-function rewrite(fs: FileScan, plan: WrapPlan, recodable: ErrorSite[], mint: () => string, root: string): Rewrite {
+function rewrite(fs: FileScan, plan: WrapPlan, recodable: ErrorSite[], mint: () => string, root: string, caches: PackageCaches): Rewrite {
   /**
    * `rank` orders edits that start at the same offset (lower runs first; the edits run from the end
    * of the file backwards, so a later edit lands in front of an earlier one): replacements, then
@@ -315,7 +341,7 @@ function rewrite(fs: FileScan, plan: WrapPlan, recodable: ErrorSite[], mint: () 
   if (plan.needsImport && fs.instrument?.importEdit) {
     edits.push({ start: fs.instrument.importEdit.at, statement: fs.instrument.importEdit.text });
   } else if (plan.needsImport) {
-    const stmt = importStatement(moduleStyle(root, fs), plan.local!, runtimeModuleFor(root, fs.file));
+    const stmt = importStatement(moduleStyle(root, fs, caches), plan.local!, runtimeModuleFor(root, fs.file, caches.runtimeModules));
     edits.push({ start: fs.importInsertAt, statement: fs.importInsertPrefix + stmt + fs.importInsertSuffix });
   }
   // Backwards by offset. At one offset: replacements first, openers (inner before outer, so the outer
@@ -370,6 +396,11 @@ function verifyRewrite(fs: FileScan, out: Rewrite, recodable: ErrorSite[], index
 // ---------------------------------------------------------------- generate
 
 export async function generate(loaded: LoadedConfig, options: GenerateOptions = {}): Promise<GenerateResult> {
+  return generateFromScan(loaded, options);
+}
+
+/** Internal to doctor. A snapshot is valid for one diagnosis, never across writes. */
+export async function generateFromScan(loaded: LoadedConfig, options: GenerateOptions, snapshot?: ScanResult): Promise<GenerateResult> {
   const dryRun = options.dryRun ?? false;
   const { namespace } = loaded.config;
   const regPath = registryPath(loaded.root, loaded.config.registry);
@@ -380,7 +411,7 @@ export async function generate(loaded: LoadedConfig, options: GenerateOptions = 
       [`Restore the intended namespace in ${loaded.config.registry} or callsign.config.json, then run generate`],
     );
   }
-  const scan = await scanProject(loaded);
+  const scan = snapshot ?? await scanProject(loaded);
 
   const result: GenerateResult = {
     dryRun,
@@ -422,6 +453,7 @@ export async function generate(loaded: LoadedConfig, options: GenerateOptions = 
     (site) => site.file,
   );
 
+  const caches: PackageCaches = { types: new Map(), runtimeModules: new Map() };
   const taken = new Set<string>([...Object.keys(previous?.errors ?? {}), ...identified.map((s) => s.code!)]);
   const idSource = options.idSource ?? randomHex;
   const mint = () => mintCode(namespace, taken, idSource);
@@ -438,7 +470,7 @@ export async function generate(loaded: LoadedConfig, options: GenerateOptions = 
     for (const [site, reason] of failed) failedCopies.set(site, reason);
     if (plan.wrappable.length === 0 && plan.marks.length === 0 && recodable.length === 0) continue;
 
-    const out = rewrite(fs, plan, recodable, mint, loaded.root);
+    const out = rewrite(fs, plan, recodable, mint, loaded.root, caches);
     for (const n of out.notes) result.skipped.push({ file: n.site.file, line: n.site.line, reason: `Shown code not updated, check the message by hand: ${n.reason}` });
     const undo = (reason: string) => {
       for (const s of [...plan.wrappable, ...plan.marks]) result.skipped.push({ file: s.file, line: s.line, reason });
@@ -458,7 +490,7 @@ export async function generate(loaded: LoadedConfig, options: GenerateOptions = 
       continue;
     }
 
-    if (!dryRun) writeFileSync(target, out.text);
+    if (!dryRun) atomicWrite(target, out.text);
     result.filesChanged.push(fs.file);
     newSites.push(...out.assigned, ...out.recoded.map((r) => r.to));
     result.assigned.push(...out.assigned.map((s) => ({ ...viewSite(s), provisional: dryRun })));

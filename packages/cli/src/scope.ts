@@ -10,7 +10,7 @@
  * understood, it should cause a site to be skipped, never rewritten unsafely.
  */
 
-import { patternNames, staticString, unwrapTs, walk, type Node } from "./ast.js";
+import { patternNames, staticString, unwrapTs, type Node } from "./ast.js";
 import { groupBy } from "./util.js";
 
 export interface Binding {
@@ -22,6 +22,8 @@ export interface Binding {
   declStart: number;
   /** True when this binding is `identify` imported/required from the runtime package. */
   runtimeIdentify: boolean;
+  /** A directly invoked arrow with an omitted or explicit constructor argument. */
+  immediateValue?: Node;
   /**
    * For bindings created by an import (or a destructured `require` of a string),
    * the module specifier and the imported name ("default" and "*" for default
@@ -97,7 +99,19 @@ export function collectBindings(program: Node, runtimeModule: string): Binding[]
     return b;
   };
   const addParams = (fn: Node) => {
-    for (const p of fn.params as Node[]) for (const id of patternNames(p)) add(id, fn);
+    const call = ancestors.at(-1);
+    const immediate = fn.type === "ArrowFunctionExpression" && call?.type === "CallExpression" &&
+      call.callee === fn && !(call.arguments as Node[]).some(arg => arg.type === "SpreadElement");
+    for (const [i, p] of (fn.params as Node[]).entries()) {
+      for (const id of patternNames(p)) {
+        const binding = add(id, fn);
+        if (!immediate) continue;
+        const value = call.arguments[i] ?? (p.type === "AssignmentPattern" ? p.right : undefined);
+        if ((p === id || (p.left === id && i >= call.arguments.length)) && value?.type === "Identifier") {
+          binding.immediateValue = value;
+        }
+      }
+    }
   };
 
   const addImport = (node: Node) => {
@@ -161,52 +175,87 @@ export function collectBindings(program: Node, runtimeModule: string): Binding[]
     }
   };
 
-  walk(program, [], (node, ancestors) => {
+  const ancestors: Node[] = [];
+  const visit = (node: Node) => {
     // Ambient declarations (`declare const Error: ...`, `declare global { ... }`) describe values that exist
-    // elsewhere; they declare nothing in this file, so they must not shadow a built-in.
-    if (node.declare === true && (node.type === "VariableDeclaration" || node.type === "ClassDeclaration")) return;
-    if (ancestors.some((a) => a.type === "TSModuleDeclaration" && a.declare === true)) return;
-    switch (node.type) {
-      case "ImportDeclaration":
-        addImport(node);
-        break;
-      case "VariableDeclaration":
-        addVariables(node, ancestors);
-        break;
-      case "FunctionDeclaration":
-      case "ClassDeclaration":
-      case "TSEnumDeclaration":
-      case "TSImportEqualsDeclaration":
-        if (node.id?.type === "Identifier") {
-          add(node.id, nearest(ancestors, BLOCK_LIKE));
-          if (node.type === "ClassDeclaration") add(node.id, node);
-        }
-        if (node.type === "FunctionDeclaration") addParams(node);
-        break;
-      case "TSModuleDeclaration":
-        if (node.id?.type === "Identifier" && !node.declare) add(node.id, nearest(ancestors, BLOCK_LIKE));
-        break;
-      case "FunctionExpression":
-      case "ClassExpression":
-        if (node.id?.type === "Identifier") add(node.id, node);
-        if (node.type === "FunctionExpression") addParams(node);
-        break;
-      case "ArrowFunctionExpression":
-      case "ObjectMethod":
-      case "ClassMethod":
-      case "ClassPrivateMethod":
-        addParams(node);
-        break;
-      case "CatchClause":
-        for (const id of patternNames(node.param)) add(id, node);
-        break;
+    // elsewhere; they declare nothing in this file, so they must not shadow a built-in. A declared
+    // module's whole subtree is ambient, so skip it without descending.
+    if (node.type === "TSModuleDeclaration" && node.declare === true) return;
+    if (!(node.declare === true && (node.type === "VariableDeclaration" || node.type === "ClassDeclaration"))) {
+      switch (node.type) {
+        case "ImportDeclaration":
+          addImport(node);
+          break;
+        case "VariableDeclaration":
+          addVariables(node, ancestors);
+          break;
+        case "FunctionDeclaration":
+        case "ClassDeclaration":
+        case "TSEnumDeclaration":
+        case "TSImportEqualsDeclaration":
+          if (node.id?.type === "Identifier") {
+            add(node.id, nearest(ancestors, BLOCK_LIKE));
+            if (node.type === "ClassDeclaration") add(node.id, node);
+          }
+          if (node.type === "FunctionDeclaration") addParams(node);
+          break;
+        case "TSModuleDeclaration":
+          if (node.id?.type === "Identifier" && !node.declare) add(node.id, nearest(ancestors, BLOCK_LIKE));
+          break;
+        case "FunctionExpression":
+        case "ClassExpression":
+          if (node.id?.type === "Identifier") add(node.id, node);
+          if (node.type === "FunctionExpression") addParams(node);
+          break;
+        case "ArrowFunctionExpression":
+        case "ObjectMethod":
+        case "ClassMethod":
+        case "ClassPrivateMethod":
+          addParams(node);
+          break;
+        case "CatchClause":
+          for (const id of patternNames(node.param)) add(id, node);
+          break;
+      }
     }
-  });
+    ancestors.push(node);
+    for (const key in node) {
+      if (!Object.hasOwn(node, key)) continue;
+      switch (key) {
+        case "loc":
+        case "start":
+        case "end":
+        case "type":
+        case "extra":
+        case "range":
+        case "leadingComments":
+        case "trailingComments":
+        case "innerComments":
+        case "tokens":
+          continue;
+        default:
+          break;
+      }
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+          const child = value[i];
+          if (child !== null && typeof child === "object" && typeof child.type === "string") visit(child);
+        }
+      } else if (value !== null && typeof value === "object" && typeof value.type === "string") {
+        visit(value);
+      }
+    }
+    ancestors.pop();
+  };
+  visit(program);
   // A destructured require() is a module import only when `require` is the CommonJS global,
   // not a local function (createRequire results keep their v0.1 handling for identify()).
-  const index = new ScopeIndex(bindings);
-  for (const { binding, requireAt } of fromRequire) {
-    if (index.resolve("require", requireAt) !== null) delete binding.import;
+  if (fromRequire.length > 0) {
+    const index = new ScopeIndex(bindings);
+    for (const { binding, requireAt } of fromRequire) {
+      if (index.resolve("require", requireAt) !== null) delete binding.import;
+    }
   }
   return bindings;
 }
@@ -236,16 +285,25 @@ export class ScopeIndex {
   redeclared(): Set<number> {
     const out = new Set<number>();
     for (const list of this.byName.values()) {
-      for (const a of list) {
-        for (const b of list) {
-          if (a.declStart !== b.declStart && a.scopeStart === b.scopeStart && a.scopeEnd === b.scopeEnd) out.add(a.declStart);
+      if (list.length < 2) continue;
+      const first = new Map<string, number>();
+      for (const b of list) {
+        const key = b.scopeStart + ":" + b.scopeEnd;
+        const prior = first.get(key);
+        if (prior === undefined) first.set(key, b.declStart);
+        else if (prior !== b.declStart) {
+          out.add(prior);
+          out.add(b.declStart);
         }
       }
     }
     return out;
   }
 
-  /** Whether `name` is declared anywhere in the file. */
+  declaredNames(): Iterable<string> {
+    return this.byName.keys();
+  }
+
   declares(name: string): boolean {
     return this.byName.has(name);
   }
