@@ -12,7 +12,7 @@ pnpm demo -- --keep            # keep the demo workspace afterwards and explore 
 pnpm demo -- --transcript out.txt
 ```
 
-Needs this repo installed (`pnpm install`) and Node ≥ 22.12. The `demo` script builds
+Needs this repo installed (`pnpm install`) and Node `^22.18.0 || >=24.11.0`. The `demo` script builds
 Callsign first. Nothing is changed in this repository: the demo copies
 [`app/`](app) to a temporary workspace, works there, and deletes it afterwards (unless
 `--keep`).
@@ -85,16 +85,6 @@ FINALE - one code, before and after
   Act 3   src/billing/charge.js:28  processPayment()  "Issuer gateway unavailable"
 Demo passed: 18 checks.
 ```
-
-## Watch it as a film
-
-The same three acts, recreated as product surfaces in React (checkout page, terminal, code
-morphs) with Remotion + Remocn, are in
-[`launch-video/`](../../launch-video/README.md#product-demo-film):
-[out/Callsign-Product-Demo.mp4](../../launch-video/out/Callsign-Product-Demo.mp4) (48s, silent,
-works muted). Rebuild there with `npm run product-demo`; `npm run product-demo:check` runs its
-frame gate. The film uses this demo's captured live-run values; this terminal demo remains the
-runnable ground truth.
 
 ## Keeping it honest
 

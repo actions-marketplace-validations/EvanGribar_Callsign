@@ -18,10 +18,9 @@
 // The release workflow runs --built before it publishes and --published after, and the release-please
 // sync job runs --write on the release PR, so the skill can never ship hashes of the wrong files.
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(import.meta.dirname, "..");
 const SKILL = join(root, "skills/callsign-setup/SKILL.md");
 const START = "<!-- callsign:pinned-release:start -->";
 const END = "<!-- callsign:pinned-release:end -->";
@@ -35,11 +34,12 @@ const base = `https://github.com/${repo}/releases/download/v${version}`;
 const files = {
   runtime: `callsign-runtime-${version}.tgz`,
   cli: `callsign-cli-${version}.tgz`,
+  "cli-bundle": `callsign-cli-bundle-${version}.mjs`,
   installer: "callsign-install.mjs",
   python: `callsign_runtime-${version}-py3-none-any.whl`,
 };
-// The installer and Python wheel exist from the releases that first built them; older releases have none.
-const OPTIONAL = new Set(["installer", "python"]);
+// The CLI bundle, installer and Python wheel exist from the releases that first built them; older releases have none.
+const OPTIONAL = new Set(["cli-bundle", "installer", "python"]);
 
 const parseSums = (text) => Object.fromEntries(text.split("\n").filter(Boolean).map((l) => l.trim().split(/\s+/).reverse()));
 const fetchSums = async () => {
@@ -57,7 +57,7 @@ const b = text.indexOf(END);
 if (a < 0 || b < a) fail(`skills/callsign-setup/SKILL.md has no ${START} ... ${END} block`);
 const block = text.slice(a + START.length, b);
 const current = Object.fromEntries(
-  [...block.matchAll(/^\| (runtime|cli|installer|python) \| (\S+) \| `([0-9a-f]{64})` \|$/gm)].map((m) => [m[1], { url: m[2], sha: m[3] }]),
+  [...block.matchAll(/^\| (runtime|cli|cli-bundle|installer|python) \| (\S+) \| `([0-9a-f]{64})` \|$/gm)].map((m) => [m[1], { url: m[2], sha: m[3] }]),
 );
 const pinnedVersion = /Pinned release: \*\*v([^*]+)\*\*/.exec(block)?.[1];
 
@@ -70,12 +70,12 @@ else if (flag("--write") && pinnedVersion !== version) sums = await fetchSums();
 if (flag("--write")) {
   const keep = (k) => (pinnedVersion === version ? current[k]?.sha : undefined);
   const row = (k) => {
-    const sha = sums?.[files[k]] ?? keep(k);
+    const sha = sums ? sums[files[k]] : keep(k);
     if (!sha && OPTIONAL.has(k)) return "";
     if (!sha) fail(`no SHA-256 for ${files[k]}: build the release first (pnpm pack:release) or publish it`);
     return `| ${k} | ${base}/${files[k]} | \`${sha}\` |\n`;
   };
-  const next = `\nPinned release: **v${version}**\n\n| File | URL | SHA-256 |\n| --- | --- | --- |\n${row("runtime")}${row("cli")}${row("installer")}${row("python")}`;
+  const next = `\nPinned release: **v${version}**\n\n| File | URL | SHA-256 |\n| --- | --- | --- |\n${row("runtime")}${row("cli")}${row("cli-bundle")}${row("installer")}${row("python")}`;
   if (next !== block) writeFileSync(SKILL, (text.slice(0, a + START.length) + next + text.slice(b)).replace(/\n/g, EOL));
   console.log(`pinned-release: skill pins v${version}`);
   process.exit(0);

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import pickle
 import re
@@ -118,6 +119,106 @@ class IdentifyTest(unittest.TestCase):
         a.__cause__, b.__cause__ = b, a
         self.assertIsNone(find_error_code(a))
 
+    @unittest.skipIf(sys.version_info < (3, 11), "ExceptionGroup requires Python 3.11+")
+    def test_find_follows_exception_groups(self):
+        inner = identify(ValueError("boom"), CODE)
+        group = ExceptionGroup("eg", [KeyError("plain"), inner])
+        self.assertIsNone(get_error_code(group))
+        self.assertEqual(find_error_code(group), CODE)
+        self.assertEqual(error_attributes(group), {CODE_ATTRIBUTE: CODE})
+        body = problem_details(group, status=500, incident_id="01KC9Z3Q5RA8M2T4V6W7")
+        self.assertEqual(body["code"], CODE)
+
+        base_group = BaseExceptionGroup("beg", [KeyboardInterrupt(), inner])
+        self.assertEqual(find_error_code(base_group), CODE)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "ExceptionGroup requires Python 3.11+")
+    def test_find_follows_nested_exception_groups_and_task_group(self):
+        deep = identify(RuntimeError("deep"), CODE)
+        nested = ExceptionGroup("outer", [ExceptionGroup("inner", [deep])])
+        self.assertEqual(find_error_code(nested), CODE)
+        self.assertEqual(error_attributes(nested), {CODE_ATTRIBUTE: CODE})
+        self.assertEqual(problem_details(nested)["code"], CODE)
+
+        async def run_task_group():
+            async def failing_task():
+                raise identify(ValueError("task failed"), CODE)
+
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(failing_task())
+
+        with self.assertRaises(ExceptionGroup) as ctx:
+            asyncio.run(run_task_group())
+        tg_error = ctx.exception
+        self.assertEqual(find_error_code(tg_error), CODE)
+        self.assertEqual(error_attributes(tg_error), {CODE_ATTRIBUTE: CODE})
+        self.assertEqual(problem_details(tg_error)["code"], CODE)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "ExceptionGroup requires Python 3.11+")
+    def test_find_exception_group_precedence_depth_and_cycles(self):
+        outer_code = "APP-11111111"
+        first_code = "APP-22222222"
+        second_code = "APP-33333333"
+
+        # Outer code takes precedence over inner sub-exception codes.
+        outer = identify(
+            ExceptionGroup("outer", [identify(ValueError("inner"), first_code)]),
+            outer_code,
+        )
+        self.assertEqual(find_error_code(outer), outer_code)
+
+        # Breadth-first left-to-right order: shallower match wins over deeper match.
+        bfs_group = ExceptionGroup(
+            "root",
+            [
+                ExceptionGroup("deeper", [identify(ValueError("deep"), first_code)]),
+                identify(ValueError("shallow"), second_code),
+            ],
+        )
+        self.assertEqual(find_error_code(bfs_group), second_code)
+
+        # Deterministic left-to-right order at the same depth.
+        same_depth = ExceptionGroup(
+            "same",
+            [
+                identify(ValueError("first"), first_code),
+                identify(ValueError("second"), second_code),
+            ],
+        )
+        self.assertEqual(find_error_code(same_depth), first_code)
+
+        # max_depth limits traversal into nested groups.
+        nested = ExceptionGroup("outer", [ExceptionGroup("inner", [identify(ValueError("v"), CODE)])])
+        self.assertIsNone(find_error_code(nested, max_depth=0))
+        self.assertIsNone(find_error_code(nested, max_depth=1))
+        self.assertEqual(find_error_code(nested, max_depth=2), CODE)
+
+        # Cycles through .exceptions and __cause__ terminate safely.
+        leaf = ValueError("leaf")
+        cyclic_group = ExceptionGroup("cycle", [leaf])
+        leaf.__cause__ = cyclic_group
+        self.assertIsNone(find_error_code(cyclic_group))
+
+    def test_find_handles_broken_exceptions_property(self):
+        class BrokenGroup(Exception):
+            @property
+            def exceptions(self):
+                raise RuntimeError("broken exceptions property")
+
+        self.assertIsNone(find_error_code(BrokenGroup("broken")))
+
+        # A broken .exceptions property must not prevent finding a code on __cause__.
+        cause = identify(ValueError("root cause"), CODE)
+        err = BrokenGroup("wrapper")
+        err.__cause__ = cause
+        self.assertEqual(find_error_code(err), CODE)
+
+        # Non-tuple or non-BaseException entries in .exceptions are ignored safely.
+        class WeirdGroup(Exception):
+            exceptions = ("not an exception", 123, None)
+
+        self.assertIsNone(find_error_code(WeirdGroup("weird")))
+
 
 class HelpersTest(unittest.TestCase):
     def test_incident_id(self):
@@ -144,6 +245,73 @@ class ConformanceTest(unittest.TestCase):
         body = problem_details(identify(ValueError(), CODE))
         self.assertRegex(body["code"], r"^[A-Z][A-Z0-9]{1,9}-[0-9A-F]{8}$")
         self.assertTrue(re.match(r"^[0-9A-HJKMNP-TV-Z]{20}$", body["incidentId"]))
+
+    def test_empty_stored_code_is_ignored_and_does_not_block(self):
+        inner = identify(ValueError("inner"), "APP-11111111")
+        outer = RuntimeError("outer")
+        outer.__cause__ = inner
+        outer.__callsign_code__ = ""
+        self.assertFalse(is_identified(outer))
+        self.assertIsNone(get_error_code(outer))
+        self.assertEqual(find_error_code(outer), "APP-11111111")
+        identify(outer, "APP-22222222")
+        self.assertEqual(get_error_code(outer), "APP-22222222")
+
+    def test_shared_runtime_contract_vectors(self):
+        contract_path = Path(__file__).resolve().parents[3] / "spec" / "conformance" / "runtime-contract.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        capabilities = {"cause-cycle"}
+        if sys.version_info >= (3, 11):
+            capabilities.update({"multi-error", "cause-and-children", "multi-error-cycle"})
+
+        for tc in contract["identifyCases"]:
+            with self.subTest(identify_case=tc["id"]):
+                err = ValueError(tc["id"])
+                for step in tc["steps"]:
+                    self.assertIs(identify(err, step["code"]), err)
+                    self.assertEqual(is_identified(err), step["expectIdentified"])
+                    self.assertEqual(get_error_code(err), step["expectCode"])
+
+        def build_node(spec):
+            if "children" in spec:
+                err = ExceptionGroup("group", [build_node(c) for c in spec["children"]])
+            else:
+                err = ValueError("err")
+            if "cause" in spec:
+                err.__cause__ = build_node(spec["cause"])
+            if "code" in spec:
+                identify(err, spec["code"])
+            return err
+
+        executed = 0
+        for tc in contract["findCases"]:
+            if not set(tc.get("requires", [])).issubset(capabilities):
+                continue
+            executed += 1
+            with self.subTest(find_case=tc["id"]):
+                kind = tc["kind"]
+                if kind == "node":
+                    err = build_node(tc["node"])
+                    self.assertEqual(get_error_code(err), tc.get("expectGetCode"))
+                    self.assertEqual(find_error_code(err), tc["expectFindCode"])
+                elif kind == "depth-chain":
+                    cur = identify(ValueError("leaf"), tc["leafCode"])
+                    for i in range(tc["depth"]):
+                        nxt = RuntimeError(f"wrap-{i}")
+                        nxt.__cause__ = cur
+                        cur = nxt
+                    self.assertEqual(find_error_code(cur), tc["expectFindCode"])
+                elif kind == "cycle":
+                    if tc["cycleType"] == "cause":
+                        a, b = ValueError("a"), ValueError("b")
+                        a.__cause__, b.__cause__ = b, a
+                        self.assertEqual(find_error_code(a), tc["expectFindCode"])
+                    else:
+                        leaf = ValueError("leaf")
+                        group = ExceptionGroup("cycle", [leaf])
+                        leaf.__cause__ = group
+                        self.assertEqual(find_error_code(group), tc["expectFindCode"])
+        self.assertGreater(executed, 0)
 
 
 if __name__ == "__main__":

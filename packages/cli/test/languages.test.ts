@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { languageById, languageOf } from "../src/languages/catalog.js";
+import { detectLanguages } from "../src/languages/detect.js";
 import { lex } from "../src/languages/lexer.js";
 import { identifiersIn, isIdentStart, lastSegment } from "../src/languages/text.js";
 import { scanSource } from "../src/scan.js";
@@ -16,6 +17,10 @@ const config = (include: string[], extra: object = {}) => ({ namespace: "APP", i
 
 function lexed(id: string, source: string) {
   return lex(source, languageById(id)!);
+}
+
+function lSlice(source: string, s: { contentStart: number; contentEnd: number }) {
+  return source.slice(s.contentStart, s.contentEnd);
 }
 
 describe("lexer", () => {
@@ -45,10 +50,292 @@ describe("lexer", () => {
   });
 
   it("never throws on unterminated input", () => {
-    for (const id of ["python", "rust", "lua", "csharp", "ruby", "sql"]) {
+    for (const id of ["python", "rust", "lua", "csharp", "ruby", "php", "sql"]) {
       const l = lexed(id, `x = "open\n/* never closed\n'`);
       expect(l.mask).toHaveLength(l.source.length);
     }
+    const unterminatedRegex = lexed("ruby", `x = /can't\nraise StandardError, "boom"\n`);
+    expect(unterminatedRegex.mask).toHaveLength(unterminatedRegex.source.length);
+    expect(unterminatedRegex.mask).toContain(`raise StandardError,`);
+
+    const unterminatedHeredoc = lexed("php", `<?php\n$s = <<<EOT\nDon't close`);
+    expect(unterminatedHeredoc.mask).toHaveLength(unterminatedHeredoc.source.length);
+
+    const unterminatedRubyHeredoc = lexed("ruby", `a, b = <<~FIRST, <<~SECOND\n  raise "fake"\n  Don't close`);
+    expect(unterminatedRubyHeredoc.mask).toHaveLength(unterminatedRubyHeredoc.source.length);
+    expect(unterminatedRubyHeredoc.mask).not.toContain(`raise`);
+
+    const rubyHeredocAtEof = lexed("ruby", `x = <<EOF`);
+    expect(rubyHeredocAtEof.mask).toHaveLength(rubyHeredocAtEof.source.length);
+  });
+
+  it("handles Ruby regex literals with apostrophes without misclassifying division", () => {
+    const src = [
+      `x = /can't/`,
+      `y = /'/`,
+      `z = / 'foo/`,
+      `esc = /a\\/b'c/i`,
+      `cls = /[/'a]/`,
+      `raise StandardError, "boom"`,
+      `# callsign:failure regex did not mask this`,
+    ].join("\n") + "\n";
+    const l = lexed("ruby", src);
+    expect(l.mask).toHaveLength(src.length);
+    expect(l.mask).toContain(`raise StandardError,`);
+    expect(l.comments.map((c) => c.value)).toEqual([" callsign:failure regex did not mask this"]);
+    expect(l.strings.map((s) => src.slice(s.start, s.end))).toEqual([`"boom"`]);
+
+    const scan = scanSource("service.rb", `def run\n  x = /can't/\n  y = /'/\n  # callsign:failure regex did not mask this\n  raise StandardError, "boom"\nend\n`);
+    expect(scan.sites.map((s) => [s.kind, s.message])).toEqual([
+      ["annotation", "regex did not mask this"],
+      ["StandardError", "boom"],
+    ]);
+
+    const divSrc = `q = a / b / c\nraise StandardError, "after division"\n`;
+    const divLex = lexed("ruby", divSrc);
+    expect(divLex.mask).toHaveLength(divSrc.length);
+    expect(divLex.mask.split("\n")[0]).toBe("q = a / b / c");
+    expect(divLex.mask).toContain(`raise StandardError,`);
+  });
+
+  it("handles Ruby heredocs (<<, <<-, <<~, quoted, multiple per line) without misreading shift/append", () => {
+    const src = [
+      `def load(arr, item)`,
+      `  arr << item`,
+      `  arr<<item`,
+      `  bits = 1 << 2`,
+      `  class << self; end`,
+      `  class <<self; end`,
+      `  out = foo() << bar`,
+      `  plain = <<EOF`,
+      `  EOF`,
+      `  raise StandardError, "fake in unindented"`,
+      `  don't panic`,
+      `EOF`,
+      `  dashed = <<-DASH.strip # callsign:failure opener line comment`,
+      `    raise StandardError, "fake in dashed"`,
+      `    # callsign:failure fake comment`,
+      `    DASH`,
+      `  squiggly = <<~SQL`,
+      `    SELECT * FROM users WHERE note = "don't"`,
+      `    SQL_NOT_END`,
+      `    raise StandardError, "fake in squiggly"`,
+      `  SQL`,
+      `  pair = [<<'SQ', <<"DQ", <<\`CMD\`]`,
+      `raise "fake in sq"`,
+      `SQ`,
+      `raise "fake in dq"`,
+      `DQ`,
+      `raise "fake in cmd"`,
+      `CMD`,
+      `  raise StandardError, "real after heredocs"`,
+      `end`,
+    ].join("\n") + "\n";
+
+    const l = lexed("ruby", src);
+    expect(l.mask).toHaveLength(src.length);
+    for (let idx = 0; idx < src.length; idx++) {
+      if (src[idx] === "\n" || src[idx] === "\r") expect(l.mask[idx]).toBe(src[idx]);
+    }
+    const maskLines = l.mask.split("\n");
+    expect(maskLines[1]).toBe("  arr << item");
+    expect(maskLines[2]).toBe("  arr<<item");
+    expect(maskLines[3]).toBe("  bits = 1 << 2");
+    expect(maskLines[4]).toBe("  class << self; end");
+    expect(maskLines[5]).toBe("  class <<self; end");
+    expect(maskLines[6]).toBe("  out = foo() << bar");
+    expect(l.mask).not.toContain("fake in unindented");
+    expect(l.mask).not.toContain("fake in dashed");
+    expect(l.mask).not.toContain("fake in squiggly");
+    expect(l.mask).not.toContain("fake in sq");
+    expect(l.mask).not.toContain("fake in dq");
+    expect(l.mask).not.toContain("fake in cmd");
+    expect(l.mask).toContain("raise StandardError,");
+    expect(l.comments.map((c) => c.value)).toEqual([" callsign:failure opener line comment"]);
+
+    const scan = scanSource("service.rb", src);
+    expect(scan.sites.map((s) => [s.kind, s.message])).toEqual([
+      ["annotation", "opener line comment"],
+      ["StandardError", "real after heredocs"],
+    ]);
+
+    const crlfSrc = `sql = <<~SQL\r\n  don't\r\n  raise "fake"\r\n  SQL\r\nraise StandardError, "real"\r\n`;
+    const crlfLex = lexed("ruby", crlfSrc);
+    expect(crlfLex.mask).toHaveLength(crlfSrc.length);
+    for (let idx = 0; idx < crlfSrc.length; idx++) {
+      if (crlfSrc[idx] === "\r" || crlfSrc[idx] === "\n") expect(crlfLex.mask[idx]).toBe(crlfSrc[idx]);
+    }
+    expect(scanSource("crlf.rb", crlfSrc).sites.map((s) => [s.kind, s.message])).toEqual([["StandardError", "real"]]);
+  });
+
+  it("handles PHP heredocs and nowdocs with apostrophes, fake throws, and indented closing markers", () => {
+    const heredocSrc = [
+      `<?php`,
+      `$a = <<<EOT`,
+      `Don't panic`,
+      `'leading quote`,
+      `throw new RuntimeException("fake in heredoc");`,
+      `// callsign:failure fake comment`,
+      `EOT_NOT_END`,
+      `EOT;`,
+      `$b = <<<"DOC"`,
+      `    'indented heredoc`,
+      `    throw new RuntimeException("fake in dq heredoc");`,
+      `    DOC;`,
+      `$c = <<<'NOW'`,
+      `    Don't interpolate 'here`,
+      `    throw new RuntimeException("fake in nowdoc");`,
+      `    NOW;`,
+      `// callsign:failure heredoc did not mask this`,
+      `throw new RuntimeException("boom");`,
+    ].join("\n") + "\n";
+    const l = lexed("php", heredocSrc);
+    expect(l.mask).toHaveLength(heredocSrc.length);
+    expect(l.mask).not.toContain("fake in heredoc");
+    expect(l.mask).not.toContain("fake in dq heredoc");
+    expect(l.mask).not.toContain("fake in nowdoc");
+    expect(l.mask).toContain(`throw new RuntimeException(`);
+    expect(l.comments.map((c) => c.value)).toEqual([" callsign:failure heredoc did not mask this"]);
+
+    const scan = scanSource("service.php", heredocSrc);
+    expect(scan.sites.map((s) => [s.kind, s.message])).toEqual([
+      ["annotation", "heredoc did not mask this"],
+      ["RuntimeException", "boom"],
+    ]);
+  });
+
+  it("blocks identifier-preceded quotes while preserving prefixed strings, Lua f[[...]], and multiline quotes", () => {
+    const lua = lexed("lua", `local x = f[[ -- not a comment ]]\n-- real comment\n`);
+    expect(lua.strings.map((s) => lua.source.slice(s.start, s.end))).toEqual([`[[ -- not a comment ]]`]);
+    expect(lua.comments.map((c) => c.value)).toEqual([" real comment"]);
+
+    const py = lexed("python", `a = r"raw"\nb = f'fmt'\n`);
+    expect(py.strings.map((s) => py.source.slice(s.start, s.end))).toEqual([`r"raw"`, `f'fmt'`]);
+
+    const rbMulti = lexed("ruby", `s = 'line 1\nraise StandardError, "masked"\nline 3'\nraise ArgumentError, "real"\n`);
+    expect(rbMulti.mask).not.toContain(`StandardError`);
+    expect(rbMulti.mask).toContain(`ArgumentError`);
+
+    const phpMulti = lexed("php", `<?php\n$s = 'line 1\nthrow new RuntimeException("masked");\nline 3';\nthrow new InvalidArgumentException("real");\n`);
+    expect(phpMulti.mask).not.toContain(`RuntimeException`);
+    expect(phpMulti.mask).toContain(`InvalidArgumentException`);
+  });
+
+  it("handles prefixed strings, triple-quote precedence, and identifier-adjacent prefixes/quotes", () => {
+    const src = [
+      `a = r"raw # not comment"`,
+      `b = f'fmt {x}'`,
+      `c = rf"""triple "inner" # still string"""`,
+      `d = BR'''single triple'''`,
+      `e = u"uni"`,
+      `f = t"tmpl"`,
+      `# real comment`,
+      `g = foo_r"not prefixed"`,
+    ].join("\n");
+    const l = lexed("python", src);
+    expect(l.comments.map((c) => c.value)).toEqual([" real comment"]);
+    expect(l.strings.map((s) => [s.prefix, s.open, l.source.slice(s.contentStart, s.contentEnd)])).toEqual([
+      ["r", '"', "raw # not comment"],
+      ["f", "'", "fmt {x}"],
+      ["rf", '"""', 'triple "inner" # still string'],
+      ["BR", "'''", "single triple"],
+      ["u", '"', "uni"],
+      ["t", '"', "tmpl"],
+    ]);
+    for (const s of l.strings) expect(l.stringAt(s.start)).toBe(s);
+    expect(l.mask).toHaveLength(src.length);
+    expect(l.mask).toContain(`g = foo_r"not prefixed"`);
+
+    const hs = lexed("haskell", `f x' = it's -- comment`);
+    expect(hs.comments.map((c) => c.value)).toEqual([" comment"]);
+    expect(hs.strings).toEqual([]);
+    expect(hs.mask).toContain("f x' = it's");
+  });
+
+  it("handles Rust raw hashes, byte strings, lifetimes, and surrogate-pair char literals", () => {
+    const src = `let a = r"plain";\nlet b = r#"has "quotes" // not comment"#;\nlet c = br##"has "# inside"##;\nlet d = b"bytes";\nlet e = '😀';\nfn f<'a>(x: &'a str) {} // real`;
+    const l = lexed("rust", src);
+    expect(l.comments.map((c) => c.value)).toEqual([" real"]);
+    expect(l.strings.map((s) => [s.prefix, s.open, l.source.slice(s.contentStart, s.contentEnd)])).toEqual([
+      ["r", '"', "plain"],
+      ["r", '#"', 'has "quotes" // not comment'],
+      ["br", '##"', 'has "# inside'],
+      ["b", '"', "bytes"],
+      ["", "'", "😀"],
+    ]);
+    expect(l.mask).toHaveLength(src.length);
+    expect(l.mask).toContain("fn f<'a>(x: &'a str) {}");
+  });
+
+  it("handles Lua long brackets, PHP #[ attributes, and $# shell guards", () => {
+    const lua = lexed("lua", `--[==[ block\ncomment ]==]\nlocal a = [[ -- not comment ]]\nlocal b = [=[ [[nested]] ]=]\n-- tail`);
+    expect(lua.comments.map((c) => c.value)).toEqual([" block\ncomment ", " tail"]);
+    expect(lua.strings.map((s) => [s.open, lSlice(lua.source, s)])).toEqual([
+      ["[[", " -- not comment "],
+      ["[=[", " [[nested]] "],
+    ]);
+
+    const php = lexed("php", `<?php\n#[Route("/a")]\n#[AllowDynamicProperties]\n$x = 1; # comment\n// slash`);
+    expect(php.comments.map((c) => c.value)).toEqual([" comment", " slash"]);
+    expect(php.mask).toContain("#[Route(");
+
+    const sh = lexed("shell", `if [ $# -gt 0 ]; then\n  echo "$# args" # real comment\nfi\n`);
+    expect(sh.comments.map((c) => c.value)).toEqual([" real comment"]);
+    expect(sh.mask).toContain("if [ $# -gt 0 ]; then");
+  });
+
+  it("preserves CRLF line endings, exact mask lengths, and comment loc offsets", () => {
+    const src = `x = 1 # first\r\n/* block\r\nline2 */\r\ny = "a\r\nb"\r\nz = 2\r\n`;
+    const l = lexed("php", src);
+    expect(l.mask).toHaveLength(src.length);
+    for (let i = 0; i < src.length; i++) {
+      if (src[i] === "\r" || src[i] === "\n") expect(l.mask[i]).toBe(src[i]);
+    }
+    expect(l.comments.map((c) => [c.value, c.loc])).toEqual([
+      [" first", { start: { line: 1, column: 6 }, end: { line: 1, column: 13 } }],
+      [" block\r\nline2 ", { start: { line: 2, column: 0 }, end: { line: 3, column: 8 } }],
+    ]);
+    expect(l.strings).toHaveLength(1);
+    expect(l.stringAt(l.strings[0]!.start)).toBe(l.strings[0]);
+  });
+
+  it("handles nested block comments, empty files, unterminated raw/long strings, and non-ASCII custom specs", () => {
+    const nested = lexed("kotlin", `/* outer /* mid /* inner */ still */ done */ val x = 1`);
+    expect(nested.comments.map((c) => c.value)).toEqual([" outer /* mid /* inner */ still */ done "]);
+    expect(nested.mask.trim()).toBe("val x = 1");
+
+    const empty = lexed("python", "");
+    expect(empty.mask).toBe("");
+    expect(empty.comments).toEqual([]);
+    expect(empty.strings).toEqual([]);
+    expect(empty.stringAt(0)).toBeUndefined();
+
+    const untermRaw = lexed("rust", `let s = r##"never closes`);
+    expect(untermRaw.mask).toHaveLength(`let s = r##"never closes`.length);
+    expect(untermRaw.strings).toHaveLength(1);
+
+    const untermLua = lexed("lua", `--[=[ unclosed block`);
+    expect(untermLua.mask).toHaveLength(`--[=[ unclosed block`.length);
+    expect(untermLua.comments).toHaveLength(1);
+
+    const custom = lex(`§ line comment\n«block» λ"prefixed" „quoted“ code`, {
+      id: "custom",
+      name: "Custom",
+      extensions: [".cst"],
+      line: ["§"],
+      block: [{ open: "«", close: "»" }],
+      strings: [
+        { open: '"', prefixes: "λ" },
+        { open: "„", close: "“" },
+      ],
+    });
+    expect(custom.comments.map((c) => c.value)).toEqual([" line comment", "block"]);
+    expect(custom.strings.map((s) => [s.prefix, s.open, custom.source.slice(s.contentStart, s.contentEnd)])).toEqual([
+      ["λ", '"', "prefixed"],
+      ["", "„", "quoted"],
+    ]);
+    expect(custom.mask).toHaveLength(custom.source.length);
+    expect(custom.mask).toContain("code");
   });
 
   it("maps extensions to languages, and leaves JavaScript and unknown files to Babel", () => {
@@ -319,6 +606,43 @@ describe("Java, Kotlin, C# and PHP", () => {
     expect((await fx.cli("check")).code).toBe(0);
   });
 
+  it("Kotlin: places fallback import after leading @file: annotations", async () => {
+    const single = `@file:Suppress("UNUSED_PARAMETER")\n\nfun greet(name: String) {\n    throw IllegalArgumentException("bad")\n}\n`;
+    const multiple = `// license\n@file:JvmName("Helpers")\n\n// suppress unused\n@file:Suppress("UNUSED_PARAMETER")\n\nfun helper(x: Int) {\n    throw IllegalArgumentException("bad")\n}\n`;
+    const multiline = `@file:Suppress(\n    "UNUSED_PARAMETER",\n    "NOTHING_TO_INLINE",\n)\n@file:[\n    JvmName("Multi")\n    JvmMultifileClass\n]\n\nfun multi(x: Int) {\n    throw IllegalArgumentException("bad")\n}\n`;
+    const withDoc = `@file:Suppress("UNUSED_PARAMETER")\n/** Greets someone. */\nfun documented(name: String) {\n    throw IllegalArgumentException("bad")\n}\n`;
+    const crlf = `@file:Suppress("UNUSED_PARAMETER")\r\n\r\nfun win(name: String) {\r\n    throw IllegalArgumentException("bad")\r\n}\r\n`;
+    fx = fixture(
+      {
+        "src/Single.kt": single,
+        "src/Multiple.kt": multiple,
+        "src/Multiline.kt": multiline,
+        "src/WithDoc.kt": withDoc,
+        "src/Crlf.kt": crlf,
+      },
+      config(["**/*.kt"]),
+    );
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned).toHaveLength(5);
+    expect(blind(fx.read("src/Single.kt"))).toBe(
+      `@file:Suppress("UNUSED_PARAMETER")\n\nimport io.github.evangribar.callsign.Callsign\n\nfun greet(name: String) {\n    throw Callsign.identify(IllegalArgumentException("bad"), "CODE")\n}\n`,
+    );
+    expect(blind(fx.read("src/Multiple.kt"))).toBe(
+      `// license\n@file:JvmName("Helpers")\n\n// suppress unused\n@file:Suppress("UNUSED_PARAMETER")\n\nimport io.github.evangribar.callsign.Callsign\n\nfun helper(x: Int) {\n    throw Callsign.identify(IllegalArgumentException("bad"), "CODE")\n}\n`,
+    );
+    expect(blind(fx.read("src/Multiline.kt"))).toBe(
+      `@file:Suppress(\n    "UNUSED_PARAMETER",\n    "NOTHING_TO_INLINE",\n)\n@file:[\n    JvmName("Multi")\n    JvmMultifileClass\n]\n\nimport io.github.evangribar.callsign.Callsign\n\nfun multi(x: Int) {\n    throw Callsign.identify(IllegalArgumentException("bad"), "CODE")\n}\n`,
+    );
+    expect(blind(fx.read("src/WithDoc.kt"))).toBe(
+      `@file:Suppress("UNUSED_PARAMETER")\n\nimport io.github.evangribar.callsign.Callsign\n/** Greets someone. */\nfun documented(name: String) {\n    throw Callsign.identify(IllegalArgumentException("bad"), "CODE")\n}\n`,
+    );
+    expect(blind(fx.read("src/Crlf.kt"))).toBe(
+      `@file:Suppress("UNUSED_PARAMETER")\r\n\r\nimport io.github.evangribar.callsign.Callsign\r\n\r\nfun win(name: String) {\r\n    throw Callsign.identify(IllegalArgumentException("bad"), "CODE")\r\n}\r\n`,
+    );
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
   it("C#: throw statements and expressions, using placement, rethrow", async () => {
     const src = `using System;\nusing System.Linq;\n\nnamespace Shop;\n\npublic class Orders\n{\n    public Orders(string id) : base()\n    {\n        Id = id ?? throw new ArgumentNullException(nameof(id));\n    }\n\n    public string Load(int id)\n    {\n        try { Run(); } catch (Exception) { throw; }\n        if (id == 1) throw new InvalidOperationException($"order {id} closed");\n        throw new OrderNotFoundException(@"C:\\orders\\" + id) { HelpLink = "x" };\n    }\n}\n`;
     fx = fixture({ "src/Orders.cs": src }, config(["**/*.cs"]));
@@ -336,6 +660,48 @@ describe("Java, Kotlin, C# and PHP", () => {
     expect((await fx.cli("check")).code).toBe(0);
   });
 
+  it("C#: places using directives outside #if preprocessor blocks", async () => {
+    const afterTop = `using System;\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class AfterTop\n{\n    public void Run() { throw new InvalidOperationException("bad"); }\n}\n`;
+    const onlyConditional = `// license\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class OnlyConditional\n{\n    public void Run() { throw new InvalidOperationException("bad"); }\n}\n`;
+    const nested = `using System;\n#if NET8_0_OR_GREATER\n#if DEBUG\nusing System.Diagnostics;\n#endif\nusing System.Runtime.CompilerServices;\n#else\nusing System.Text;\n#endif\n\npublic class Nested\n{\n    public void Run() { throw new InvalidOperationException("bad"); }\n}\n`;
+    const conditionalCallsign = `using System;\n#if DEBUG\nusing CallsignRuntime;\n#endif\n\npublic class ConditionalCallsign\n{\n    public void Run() { throw new InvalidOperationException("bad"); }\n}\n`;
+    const regionAndUnmatchedEndif = `#endif\n#region Imports\nusing System;\n#endregion\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class RegionCase\n{\n    public void Run() { throw new InvalidOperationException("bad"); }\n}\n`;
+    const crlfConditional = `using System;\r\n#if DEBUG\r\nusing System.Diagnostics;\r\n#endif\r\n\r\npublic class CrlfCase\r\n{\r\n    public void Run() { throw new InvalidOperationException("bad"); }\r\n}\r\n`;
+    fx = fixture(
+      {
+        "src/AfterTop.cs": afterTop,
+        "src/OnlyConditional.cs": onlyConditional,
+        "src/Nested.cs": nested,
+        "src/ConditionalCallsign.cs": conditionalCallsign,
+        "src/RegionCase.cs": regionAndUnmatchedEndif,
+        "src/CrlfCase.cs": crlfConditional,
+      },
+      config(["**/*.cs"]),
+    );
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned).toHaveLength(6);
+    expect(blind(fx.read("src/AfterTop.cs"))).toBe(
+      `using System;\nusing CallsignRuntime;\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class AfterTop\n{\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\n}\n`,
+    );
+    expect(blind(fx.read("src/OnlyConditional.cs"))).toBe(
+      `// license\nusing CallsignRuntime;\n\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class OnlyConditional\n{\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\n}\n`,
+    );
+    expect(blind(fx.read("src/Nested.cs"))).toBe(
+      `using System;\nusing CallsignRuntime;\n#if NET8_0_OR_GREATER\n#if DEBUG\nusing System.Diagnostics;\n#endif\nusing System.Runtime.CompilerServices;\n#else\nusing System.Text;\n#endif\n\npublic class Nested\n{\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\n}\n`,
+    );
+    expect(blind(fx.read("src/ConditionalCallsign.cs"))).toBe(
+      `using System;\nusing CallsignRuntime;\n#if DEBUG\nusing CallsignRuntime;\n#endif\n\npublic class ConditionalCallsign\n{\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\n}\n`,
+    );
+    expect(blind(fx.read("src/RegionCase.cs"))).toBe(
+      `#endif\n#region Imports\nusing System;\nusing CallsignRuntime;\n#endregion\n#if DEBUG\nusing System.Diagnostics;\n#endif\n\npublic class RegionCase\n{\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\n}\n`,
+    );
+    expect(blind(fx.read("src/CrlfCase.cs"))).toBe(
+      `using System;\r\nusing CallsignRuntime;\r\n#if DEBUG\r\nusing System.Diagnostics;\r\n#endif\r\n\r\npublic class CrlfCase\r\n{\r\n    public void Run() { throw Callsign.Identify(new InvalidOperationException("bad"), "CODE"); }\r\n}\r\n`,
+    );
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
   it("PHP: fully qualified identify, no import, attributes are not comments", async () => {
     const src = `<?php\nnamespace App;\n\n#[Route('/orders')]\nclass Orders\n{\n    public function load(int $id): string\n    {\n        if ($id === 1) throw new \\InvalidArgumentException('id must be positive');\n        if ($id === 2) throw new OrderNotFound("order {$id} missing");\n        throw $this->error;\n    }\n}\n`;
     fx = fixture({ "src/Orders.php": src }, config(["**/*.php"]));
@@ -347,6 +713,122 @@ describe("Java, Kotlin, C# and PHP", () => {
     const out = blind(fx.read("src/Orders.php"));
     expect(out).toContain(`throw \\Callsign\\identify(new \\InvalidArgumentException('id must be positive'), 'CODE');`);
     expect(out.startsWith(`<?php\nnamespace App;\n\n#[Route('/orders')]`)).toBe(true);
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
+  it("C#: stops at ternary colons and classifies brace-only object-initializer throws", async () => {
+    const src = `using System;
+
+namespace Shop;
+
+public class Orders
+{
+    public int Load(bool bad, bool alt)
+    {
+        var a = bad ? throw new ArgumentException("bad") : 42;
+        var b = bad ? throw new CustomException<int?> { StatusCode = 404 } : 42;
+        if (bad) throw new CustomException { StatusCode = 404 };
+        if (alt)
+            throw new CustomException
+            {
+                StatusCode = 500
+            };
+        if (bad && alt) throw new CustomException { StatusCode = 404 }.WithDetail();
+        if (!bad) throw new InvalidOperationException("x").WithDetail();
+        if (!alt) throw global::System.Errors.Make();
+        var c = bad ? throw alt ? new ArgumentException("a") : new InvalidOperationException("b") : 42;
+        throw new Foo;
+    }
+}
+`;
+    fx = fixture({ "src/Orders.cs": src }, config(["**/*.cs"]));
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned.map((s: any) => [s.line, s.kind, s.symbol, s.message])).toEqual([
+      [9, "ArgumentException", "Orders.Load", "bad"],
+      [10, "CustomException", "Orders.Load", null],
+      [11, "CustomException", "Orders.Load", null],
+      [13, "CustomException", "Orders.Load", null],
+    ]);
+    expect(gen.json.ambiguous.map((a: any) => [a.line, a.expression])).toEqual([
+      [17, "new CustomException { StatusCode = 404 }.WithDetail()"],
+      [18, 'new InvalidOperationException("x").WithDetail()'],
+      [19, "global::System.Errors.Make()"],
+      [20, 'alt ? new ArgumentException("a") : new InvalidOperationException("b")'],
+    ]);
+    expect(gen.json.throwSummary).toMatchObject({ skipped: 1, skippedBy: { other: 1 } });
+    const out = blind(fx.read("src/Orders.cs"));
+    expect(out).toContain(`var a = bad ? throw Callsign.Identify(new ArgumentException("bad"), "CODE") : 42;`);
+    expect(out).toContain(`var b = bad ? throw Callsign.Identify(new CustomException<int?> { StatusCode = 404 }, "CODE") : 42;`);
+    expect(out).toContain(`if (bad) throw Callsign.Identify(new CustomException { StatusCode = 404 }, "CODE");`);
+    expect(out).toContain(`throw Callsign.Identify(new CustomException\n            {\n                StatusCode = 500\n            }, "CODE");`);
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
+  it("PHP: stops at ternary colons while preserving :: scope resolution and nested ternaries", async () => {
+    const src = `<?php
+namespace App;
+
+class Orders
+{
+    public function load(bool $bad, bool $alt): int
+    {
+        $a = $bad ? throw new \\InvalidArgumentException('bad') : 42;
+        $b = $bad ? throw new OrderNotFound : 42;
+        if ($bad) throw Errors::make();
+        $c = $bad ? throw $alt ? new \\RuntimeException('a') : new \\LogicException('b') : 42;
+        if ($alt) throw (new \\RuntimeException('x'))->withDetail();
+        return $a + $b + $c;
+    }
+}
+`;
+    fx = fixture({ "src/Orders.php": src }, config(["**/*.php"]));
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned.map((s: any) => [s.line, s.kind, s.symbol, s.message])).toEqual([
+      [8, "InvalidArgumentException", "Orders.load", "bad"],
+      [9, "OrderNotFound", "Orders.load", null],
+    ]);
+    expect(gen.json.ambiguous.map((a: any) => [a.line, a.expression])).toEqual([
+      [10, "Errors::make()"],
+      [11, "$alt ? new \\RuntimeException('a') : new \\LogicException('b')"],
+      [12, "(new \\RuntimeException('x'))->withDetail()"],
+    ]);
+    const out = blind(fx.read("src/Orders.php"));
+    expect(out).toContain(`$a = $bad ? throw \\Callsign\\identify(new \\InvalidArgumentException('bad'), 'CODE') : 42;`);
+    expect(out).toContain(`$b = $bad ? throw \\Callsign\\identify(new OrderNotFound, 'CODE') : 42;`);
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
+  it("PHP: callsign generate instruments throws after heredocs/nowdocs and ignores fake throws inside them", async () => {
+    const src = [
+      `<?php`,
+      `class Reports`,
+      `{`,
+      `    public function build(): string`,
+      `    {`,
+      `        $html = <<<HTML`,
+      `            <p>Don't touch</p>`,
+      `            throw new RuntimeException("fake html");`,
+      `        HTML;`,
+      `        $sql = <<<'SQL'`,
+      `            SELECT 'it'`,
+      `            throw new InvalidArgumentException("fake sql");`,
+      `        SQL;`,
+      `        throw new RuntimeException("real after php heredoc");`,
+      `    }`,
+      `}`,
+    ].join("\n") + "\n";
+    fx = fixture({ "src/Reports.php": src }, config(["**/*.php"]));
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned.map((s: any) => [s.kind, s.symbol, s.message])).toEqual([
+      ["RuntimeException", "Reports.build", "real after php heredoc"],
+    ]);
+    const out = blind(fx.read("src/Reports.php"));
+    expect(out).toContain(`throw new RuntimeException("fake html");`);
+    expect(out).toContain(`throw new InvalidArgumentException("fake sql");`);
+    expect(out).toContain(`throw \\Callsign\\identify(new RuntimeException("real after php heredoc"), 'CODE');`);
     expect((await fx.cli("check")).code).toBe(0);
   });
 });
@@ -374,6 +856,54 @@ describe("Ruby", () => {
     expect(out).toContain(`raise Callsign.identify(RuntimeError.new("store closed"), "CODE") if id == 3`);
     expect(out).toContain(`raise Callsign.identify(NotPaid.new, "CODE") if id == 4`);
     expect(out).toContain(`      raise\n    rescue KeyError => e\n      raise e\n`);
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
+  it("places require after leading comments, handles missing EOF newline, and skips existing require", async () => {
+    fx = fixture(
+      {
+        "lib/comments.rb": `# frozen_string_literal: true\n# license\n\ndef fail_now\n  raise "boom"\nend\n`,
+        "lib/no_eof_nl.rb": `def fail_now\n  raise "boom"\nend\nrequire "json"`,
+        "lib/existing.rb": `require "callsign"\nrequire "json"\n\ndef fail_now\n  raise "boom"\nend\n`,
+      },
+      config(["**/*.rb"]),
+    );
+    await fx.cli("generate");
+    expect(blind(fx.read("lib/comments.rb"))).toBe(
+      `# frozen_string_literal: true\n# license\n\nrequire "callsign"\n\ndef fail_now\n  raise Callsign.identify(RuntimeError.new("boom"), "CODE")\nend\n`,
+    );
+    expect(blind(fx.read("lib/no_eof_nl.rb"))).toBe(
+      `def fail_now\n  raise Callsign.identify(RuntimeError.new("boom"), "CODE")\nend\nrequire "json"\nrequire "callsign"\n`,
+    );
+    expect(blind(fx.read("lib/existing.rb"))).toBe(
+      `require "callsign"\nrequire "json"\n\ndef fail_now\n  raise Callsign.identify(RuntimeError.new("boom"), "CODE")\nend\n`,
+    );
+    expect((await fx.cli("check")).code).toBe(0);
+  });
+
+  it("callsign generate instruments raises after Ruby regexes and heredocs without rewriting fake raises in heredocs", async () => {
+    const src = [
+      `class Queries`,
+      `  def run(input)`,
+      `    return if input =~ /don't\\/match[/'a]/i`,
+      `    ratio = 10 / 2 / 5`,
+      `    sql = <<~SQL.strip`,
+      `      SELECT * FROM orders WHERE note = "don't"`,
+      `      raise StandardError, "fake inside heredoc"`,
+      `    SQL`,
+      `    raise StandardError, "real after regex and heredoc"`,
+      `  end`,
+      `end`,
+    ].join("\n") + "\n";
+    fx = fixture({ "lib/queries.rb": src }, config(["**/*.rb"]));
+    const gen = await fx.cli("generate", "--json");
+    expect(gen.code).toBe(0);
+    expect(gen.json.assigned.map((s: any) => [s.kind, s.symbol, s.message])).toEqual([
+      ["StandardError", "Queries.run", "real after regex and heredoc"],
+    ]);
+    const out = blind(fx.read("lib/queries.rb"));
+    expect(out).toContain(`      raise StandardError, "fake inside heredoc"\n`);
+    expect(out).toContain(`    raise Callsign.identify(StandardError.new("real after regex and heredoc"), "CODE")\n`);
     expect((await fx.cli("check")).code).toBe(0);
   });
 });
@@ -422,7 +952,13 @@ describe("init", () => {
     fx = fixture({ "package.json": "{}", "src/a.ts": "export const a = 1;\n", "src/b.ts": "", "scripts/build.py": "print(1)\n" }, null);
     const r = await fx.cli("init", "--json");
     const cfg = JSON.parse(fx.read("callsign.config.json"));
-    expect(cfg).toEqual({ namespace: "APP", include: ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"], exclude: ["**/*.test.*", "**/*.spec.*"], registry: ".callsign/errors.json" });
+    expect(cfg).toEqual({
+      $schema: "https://raw.githubusercontent.com/EvanGribar/Callsign/main/spec/schemas/config.schema.json",
+      namespace: "APP",
+      include: ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"],
+      exclude: ["**/*.test.*", "**/*.spec.*"],
+      registry: ".callsign/errors.json",
+    });
     expect(r.json.languages.find((l: any) => l.id === "python")).toMatchObject({ included: false, reason: expect.stringContaining("pyproject.toml") });
   });
 
@@ -494,7 +1030,7 @@ describe("edge cases and cross-command integration", () => {
 
   it("lets doctor and setup pass on non-JavaScript projects instead of demanding @callsign/runtime", async () => {
     fx = fixture({ "pyproject.toml": "[project]\nname='x'\n", "app/a.py": `def f():\n    raise ValueError("x")\n` }, null);
-    const setupRes = await fx.cli("setup", "--json");
+    const setupRes = await fx.cli("setup", "--allow-unverified-runtime", "--json");
     expect(setupRes.code).toBe(0);
     expect(setupRes.json.ok).toBe(true);
     const doc = await fx.cli("doctor", "--json");
@@ -626,5 +1162,36 @@ describe("Python and Go simplified setup and doctor", () => {
     fx.write("requirements.txt", "callsign-runtime\n");
     doc = (await fx.cli("doctor", "--json")).json;
     expect(doc.checks.find((c: any) => c.id === "runtime").status).toBe("pass");
+  });
+});
+
+describe("detectLanguages", () => {
+  it("excludes .d.ts, .d.mts, and .d.cts from file counts while keeping .ts, .mts, and .cts", () => {
+    fx = fixture(
+      {
+        "package.json": JSON.stringify({ name: "pkg" }),
+        "src/types.d.ts": "export const A: string;\n",
+        "src/types.d.mts": "export const B: string;\n",
+        "src/types.d.cts": "export const C: string;\n",
+        "src/index.ts": "export const a = 1;\n",
+        "src/index.mts": "export const b = 2;\n",
+        "src/utils.cts": "export const c = 3;\n",
+      },
+      null,
+    );
+    const langs = detectLanguages(fx.root);
+    expect(langs).toHaveLength(1);
+    expect(langs[0]).toMatchObject({ id: "javascript", files: 3, included: true });
+
+    fx.cleanup();
+    fx = fixture(
+      {
+        "src/types.d.ts": "export const A: string;\n",
+        "src/types.d.mts": "export const B: string;\n",
+        "src/types.d.cts": "export const C: string;\n",
+      },
+      null,
+    );
+    expect(detectLanguages(fx.root)).toEqual([]);
   });
 });

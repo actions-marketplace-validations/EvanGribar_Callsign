@@ -17,10 +17,9 @@
 // Usage: node scripts/check-plugins.mjs          (check; exit 1 on drift)
 //        node scripts/check-plugins.mjs --write  (copy the skills into the plugin first)
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(import.meta.dirname, "..");
 const write = process.argv.includes("--write");
 const problems = [];
 const json = (p) => JSON.parse(readFileSync(join(root, p), "utf8"));
@@ -29,11 +28,12 @@ const expect = (cond, msg) => cond || problems.push(msg);
 // Versioned release URLs in docs. release-please's generic updater replaces only the first version
 // on a line, and these lines carry two (the tag and the file name), so this script owns them.
 const version = json("packages/runtime/package.json").version;
-const versionedDocs = ["README.md", "docs/install.md", "docs/languages.md", "docs/github-action.md", "docs/security.md", "skills/callsign-setup/SKILL.md", "runtimes/python/README.md"];
+const versionedDocs = ["README.md", "docs/install.md", "docs/languages.md", "docs/github-action.md", "docs/security.md", "skills/callsign-setup/SKILL.md", "skills/callsign-setup/references/manual-setup.md", "runtimes/python/README.md"];
 const SEMVER = String.raw`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`;
 const versionPatterns = [
   new RegExp(String.raw`(releases/download/v)(${SEMVER})(/)`, "g"),
   new RegExp(String.raw`(callsign-(?:cli|runtime)-)(${SEMVER})(\.tgz)`, "g"),
+  new RegExp(String.raw`(callsign-cli-bundle-)(${SEMVER})(\.mjs)`, "g"),
   new RegExp(String.raw`(callsign_runtime-)(${SEMVER})(-py3-none-any\.whl)`, "g"),
   new RegExp(String.raw`(Callsign@v)(${SEMVER})(\b)`, "g"),
   new RegExp(String.raw`(runtimes/go/callsign@v)(${SEMVER})(\b)`, "g"),
@@ -76,16 +76,20 @@ for (const s of copied) expect(skills.includes(s), `plugins/callsign/skills/${s}
 
 expect(json("package.json").version === version, "the root package.json version (release-please's source) must match the packages");
 expect(json("packages/cli/package.json").version === version, "@callsign/cli and @callsign/runtime versions differ");
-for (const [pyFile, re] of [
+for (const [runtimeFile, re] of [
   ["runtimes/python/pyproject.toml", /^(version\s*=\s*")([^"]+)(")/m],
   ["runtimes/python/src/callsign/__init__.py", /^(__version__\s*=\s*")([^"]+)(")/m],
+  ["runtimes/jvm/pom.xml", /(<artifactId>callsign-runtime<\/artifactId>\r?\n\s*<version>)([^<]+)(<\/version>)/],
+  ["runtimes/dotnet/src/Callsign.Runtime/Callsign.Runtime.csproj", /^(\s*<Version>)([^<]+)(<\/Version>)/m],
+  ["runtimes/ruby/callsign-runtime.gemspec", /^(\s*spec\.version\s*=\s*")([^"]+)(")/m],
+  ["runtimes/ruby/lib/callsign.rb", /^(\s*VERSION\s*=\s*")([^"]+)(")/m],
 ]) {
-  const path = join(root, pyFile);
+  const path = join(root, runtimeFile);
   const before = readFileSync(path, "utf8");
   const after = before.replace(re, `$1${version}$3`);
   if (write && after !== before) writeFileSync(path, after);
   const actual = re.exec(write ? after : before)?.[2];
-  expect(actual === version, `${pyFile}: version ${actual} must match the packages (${version})`);
+  expect(actual === version, `${runtimeFile}: version ${actual} must match the packages (${version})`);
 }
 for (const p of ["plugins/callsign/.claude-plugin/plugin.json", "plugins/callsign/plugin.json"]) {
   const m = json(p);

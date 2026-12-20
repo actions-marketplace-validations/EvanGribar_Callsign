@@ -16,9 +16,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { globSync } from "tinyglobby";
+import { stripJsonComments } from "./aliases.js";
 import { isInsideRoot, isSymlink } from "./boundary.js";
 import { CONFIG_FILE } from "./config.js";
 import { toPosix } from "./util.js";
+import { clearWorkspaceCache, registerWorkspaceRootFinder, withWorkspaceCache, workspaceCache } from "./workspace-cache.js";
+
+export { clearWorkspaceCache, withWorkspaceCache };
 
 export interface WorkspacePackage {
   /** Directory relative to the workspace root, with forward slashes ("." for the root). */
@@ -33,7 +37,7 @@ export interface Workspace {
   /** Absolute path of the workspace root. */
   root: string;
   /** Where the workspace patterns came from. */
-  source: "pnpm-workspace.yaml" | "package.json";
+  source: "pnpm-workspace.yaml" | "package.json" | "lerna.json" | "nx.json" | "rush.json";
   packages: WorkspacePackage[];
 }
 
@@ -41,6 +45,7 @@ interface PackageJson {
   name?: unknown;
   workspaces?: unknown;
   exports?: unknown;
+  imports?: unknown;
   source?: unknown;
   module?: unknown;
   main?: unknown;
@@ -48,10 +53,11 @@ interface PackageJson {
   typings?: unknown;
 }
 
-function readJson(path: string): PackageJson | null {
+function readJson(path: string, jsonc = false): Record<string, unknown> | null {
   try {
-    const v = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as PackageJson) : null;
+    const raw = readFileSync(path, "utf8");
+    const v = JSON.parse(jsonc ? stripJsonComments(raw) : raw) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -82,7 +88,7 @@ export function parsePnpmWorkspace(text: string): string[] {
 }
 
 /** Workspace patterns declared in `dir`, or null when it is not a workspace root. */
-function patternsIn(dir: string): { patterns: string[]; source: Workspace["source"] } | null {
+function patternsIn(dir: string): { patterns: string[]; source: Workspace["source"]; manifestFile?: "package.json" | "project.json" } | null {
   const pnpm = join(dir, "pnpm-workspace.yaml");
   if (existsSync(pnpm)) {
     try {
@@ -91,38 +97,58 @@ function patternsIn(dir: string): { patterns: string[]; source: Workspace["sourc
       return null;
     }
   }
-  const pkg = readJson(join(dir, "package.json"));
+  const pkg = readJson(join(dir, "package.json")) as PackageJson | null;
   const ws = pkg?.workspaces;
   const list = Array.isArray(ws) ? ws : ws && typeof ws === "object" ? (ws as { packages?: unknown }).packages : undefined;
-  if (!Array.isArray(list)) return null;
-  return { patterns: list.filter((p): p is string => typeof p === "string" && p.length > 0), source: "package.json" };
-}
-
-const cache = new Map<string, Workspace | null>();
-
-/** Forget cached workspaces (tests change files between runs). */
-export function clearWorkspaceCache(): void {
-  cache.clear();
+  if (Array.isArray(list)) {
+    return { patterns: list.filter((p): p is string => typeof p === "string" && p.length > 0), source: "package.json" };
+  }
+  const lerna = readJson(join(dir, "lerna.json"));
+  if (lerna) {
+    const pkgs = Array.isArray(lerna.packages)
+      ? lerna.packages.filter((p): p is string => typeof p === "string" && p.length > 0)
+      : lerna.useWorkspaces === true
+        ? null
+        : ["packages/*"];
+    if (pkgs) return { patterns: pkgs, source: "lerna.json" };
+  }
+  const rush = readJson(join(dir, "rush.json"), true);
+  if (rush && Array.isArray(rush.projects)) {
+    const folders = rush.projects
+      .map((p) => (p && typeof p === "object" ? (p as { projectFolder?: unknown }).projectFolder : undefined))
+      .filter((p): p is string => typeof p === "string" && p.length > 0);
+    return { patterns: folders, source: "rush.json" };
+  }
+  const nx = readJson(join(dir, "nx.json"));
+  if (nx) {
+    return { patterns: ["**"], source: "nx.json", manifestFile: "project.json" };
+  }
+  return null;
 }
 
 /** Read the workspace rooted at `root` (absolute), or null when `root` declares no workspaces. */
 export function readWorkspace(root: string): Workspace | null {
   const key = resolve(root);
-  if (cache.has(key)) return cache.get(key)!;
+  const cache = workspaceCache.getStore();
+  if (cache?.has(key)) return cache.get(key)!;
   const declared = patternsIn(key);
   let ws: Workspace | null = null;
   if (declared) {
+    const manifestFile = declared.manifestFile ?? "package.json";
     const positive = declared.patterns.filter((p) => !p.startsWith("!")).map((p) => p.replace(/^\.\//, "").replace(/\/+$/, ""));
     const negative = declared.patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1).replace(/^\.\//, ""));
     // `!dir/` names a directory: everything below it is excluded, not just its own package.json.
     const excluded = negative.flatMap((n) => {
       const dir = n.replace(/\/+$/, "");
-      return n.endsWith("/") && !dir.endsWith("/**") ? [`${dir}/package.json`, `${dir}/**`] : [`${dir}/package.json`];
+      return n.endsWith("/") && !dir.endsWith("/**") ? [`${dir}/${manifestFile}`, `${dir}/**`] : [`${dir}/${manifestFile}`];
     });
+    const baseIgnore = manifestFile === "project.json"
+      ? ["**/node_modules/**", "**/.git/**", "**/dist/**", "**/build/**", "**/out/**", "**/.nx/**"]
+      : ["**/node_modules/**", "**/.git/**"];
     const found = positive.length
-      ? globSync(positive.map((p) => `${p}/package.json`), {
+      ? globSync(positive.map((p) => `${p}/${manifestFile}`), {
           cwd: key,
-          ignore: ["**/node_modules/**", "**/.git/**", ...excluded],
+          ignore: [...baseIgnore, ...excluded],
           onlyFiles: true,
           dot: false,
           expandDirectories: false,
@@ -135,12 +161,14 @@ export function readWorkspace(root: string): Workspace | null {
       if (isSymlink(abs) || !isInsideRoot(key, abs)) continue;
       const dir = posix.dirname(f);
       if (dir === ".") continue;
-      const name = readJson(abs)?.name;
-      packages.push({ dir, name: typeof name === "string" ? name : null, hasConfig: existsSync(join(key, dir, CONFIG_FILE)) });
+      const pkgName = manifestFile === "project.json"
+        ? (readJson(join(key, dir, "package.json"))?.name ?? readJson(abs)?.name)
+        : readJson(abs)?.name;
+      packages.push({ dir, name: typeof pkgName === "string" ? pkgName : null, hasConfig: existsSync(join(key, dir, CONFIG_FILE)) });
     }
     ws = { root: key, source: declared.source, packages };
   }
-  cache.set(key, ws);
+  cache?.set(key, ws);
   return ws;
 }
 
@@ -163,6 +191,8 @@ export function findWorkspace(dir: string): Workspace | null {
   }
 }
 
+registerWorkspaceRootFinder((dir) => findWorkspace(dir)?.root ?? null);
+
 /** A Callsign project in a workspace. */
 export interface WorkspaceProject {
   /** Absolute path. */
@@ -173,11 +203,21 @@ export interface WorkspaceProject {
   name: string | null;
 }
 
+/** Whether a root callsign.config.json defines its own project (has an explicit `namespace`), rather than acting purely as a shared base config for `extends: "//"`. */
+export function isRootProjectConfig(root: string): boolean {
+  const path = join(root, CONFIG_FILE);
+  if (!existsSync(path)) return false;
+  const raw = readJson(path);
+  // If invalid JSON or explicitly has a namespace, treat it as a root project so errors are surfaced.
+  return raw === null || typeof raw.namespace === "string";
+}
+
 /**
  * The Callsign projects to run when a command starts in `cwd`, or null for a
  * plain single project (the behavior without workspaces). It is a list only when
  * `cwd` is a workspace root and at least one workspace package has its own
- * callsign.config.json; the root is included when it has a config too.
+ * callsign.config.json; the root is included when its config declares a
+ * namespace (a root config without `namespace` is a shared base config only).
  */
 export function listProjects(cwd: string): WorkspaceProject[] | null {
   const ws = readWorkspace(cwd);
@@ -185,7 +225,7 @@ export function listProjects(cwd: string): WorkspaceProject[] | null {
   const withConfig = ws.packages.filter((p) => p.hasConfig);
   if (withConfig.length === 0) return null;
   const projects: WorkspaceProject[] = withConfig.map((p) => ({ root: join(ws.root, p.dir), dir: p.dir, name: p.name }));
-  if (existsSync(join(ws.root, CONFIG_FILE))) {
+  if (isRootProjectConfig(ws.root)) {
     const name = readJson(join(ws.root, "package.json"))?.name;
     projects.unshift({ root: ws.root, dir: ".", name: typeof name === "string" ? name : null });
   }
@@ -240,8 +280,22 @@ function exportTargets(exportsField: unknown, subpath: string): string[] | null 
 }
 
 /**
+ * Map a compiled build output path back to candidate `src/` paths.
+ * Handles both nested dual-build prefixes (`dist/esm/`, `dist/cjs/`, `build/esm/`, `lib/cjs/`, ...)
+ * and single leading build directories (`dist/`, `build/`, `lib/`, `out/`, `esm/`, `cjs/`).
+ */
+function sourceCandidatesFromBuild(clean: string): string[] {
+  const out: string[] = [];
+  const nested = clean.replace(/^(?:dist|build|lib|out)\/(?:esm|cjs|mjs|es|types)\//, "src/");
+  if (nested !== clean) out.push(nested.replace(/\.(m|c)?jsx?$/, ""));
+  const single = clean.replace(/^(?:dist|build|lib|out|esm|cjs)\//, "src/");
+  if (single !== clean) out.push(single.replace(/\.(m|c)?jsx?$/, ""));
+  return out;
+}
+
+/**
  * Package-relative paths (without required extensions) where the source of
- * `subpath` may be. Build output (`dist/index.js`, `dist/index.d.ts`) is mapped
+ * `subpath` may be. Build output (`dist/index.js`, `dist/esm/http.js`, `dist/index.d.ts`) is mapped
  * back to `src/`, since Callsign reads source, not compiled files.
  */
 export function entryCandidates(pkg: PackageJson, subpath: string): string[] {
@@ -258,10 +312,89 @@ export function entryCandidates(pkg: PackageJson, subpath: string): string[] {
     const clean = posix.normalize(t.replace(/^\.\//, "")).replace(/\.d\.(m|c)?ts$/, "");
     if (clean.startsWith("..") || posix.isAbsolute(clean)) continue;
     out.push(clean);
-    const mapped = clean.replace(/^(dist|build|lib|out|esm|cjs)\//, "src/");
-    if (mapped !== clean) out.push(mapped.replace(/\.(m|c)?jsx?$/, ""));
+    out.push(...sourceCandidatesFromBuild(clean));
   }
   return [...new Set(out)];
+}
+
+/** Candidate project-relative paths for a Node.js `package.json` `#imports` specifier, or null. */
+export type SubpathImportResolver = (from: string, source: string) => string[] | null;
+
+/** Targets that a `package.json` `imports` map gives for a `#` specifier, with single-`*` wildcards. */
+function importTargets(importsField: unknown, specifier: string): string[] | null {
+  if (!importsField || typeof importsField !== "object" || Array.isArray(importsField)) return null;
+  const map = importsField as Record<string, unknown>;
+  if (specifier in map) return conditionTargets(map[specifier]);
+  let best: { prefixLen: number; keyLen: number; middle: string; value: unknown } | null = null;
+  for (const [key, value] of Object.entries(map)) {
+    const star = key.indexOf("*");
+    if (star < 0 || key.indexOf("*", star + 1) >= 0) continue;
+    const head = key.slice(0, star);
+    const tail = key.slice(star + 1);
+    if (specifier.startsWith(head) && specifier.endsWith(tail) && specifier.length >= head.length + tail.length) {
+      const middle = specifier.slice(head.length, specifier.length - tail.length);
+      if (!best || head.length > best.prefixLen || (head.length === best.prefixLen && key.length > best.keyLen)) {
+        best = { prefixLen: head.length, keyLen: key.length, middle, value };
+      }
+    }
+  }
+  if (!best) return null;
+  return conditionTargets(best.value).map((t) => t.replaceAll("*", () => best!.middle));
+}
+
+/**
+ * Node.js `package.json` `#imports` resolution for a project.
+ * Each file uses the nearest `package.json` in its directory or a parent directory
+ * inside `root` (never crossing `root` or following symlinks outside it).
+ */
+export function subpathImportResolver(root: string): SubpathImportResolver {
+  const rootAbs = resolve(root);
+  const nearest = new Map<string, string | null>();
+  const importsByPkg = new Map<string, unknown>();
+
+  const pkgFor = (dir: string): string | null => {
+    if (nearest.has(dir)) return nearest.get(dir)!;
+    const candidate = dir === "." ? "package.json" : `${dir}/package.json`;
+    const abs = join(rootAbs, candidate);
+    let found: string | null = null;
+    if (existsSync(abs)) {
+      found = isInsideRoot(rootAbs, abs) ? candidate : null;
+    } else if (dir !== ".") {
+      found = pkgFor(posix.dirname(dir));
+    }
+    nearest.set(dir, found);
+    return found;
+  };
+
+  const loadImports = (pkgRel: string): unknown => {
+    if (!importsByPkg.has(pkgRel)) {
+      const abs = join(rootAbs, pkgRel);
+      const pkg = isInsideRoot(rootAbs, abs) ? readJson(abs) : null;
+      importsByPkg.set(pkgRel, pkg?.imports ?? null);
+    }
+    return importsByPkg.get(pkgRel);
+  };
+
+  return (from, source) => {
+    if (!source.startsWith("#")) return null;
+    const pkgRel = pkgFor(posix.dirname(from));
+    if (!pkgRel) return null;
+    const targets = importTargets(loadImports(pkgRel), source);
+    if (!targets || targets.length === 0) return null;
+    const pkgDir = posix.dirname(pkgRel);
+    const out: string[] = [];
+    for (const t of targets) {
+      if (!t.startsWith("./")) continue;
+      const cleanPkgRel = posix.normalize(t.replace(/^\.\//, "")).replace(/\.d\.(m|c)?ts$/, "");
+      if (cleanPkgRel === ".." || cleanPkgRel.startsWith("../") || posix.isAbsolute(cleanPkgRel)) continue;
+      for (const candidate of [cleanPkgRel, ...sourceCandidatesFromBuild(cleanPkgRel)]) {
+        const projectRel = posix.normalize(pkgDir === "." ? candidate : posix.join(pkgDir, candidate));
+        if (projectRel === ".." || projectRel.startsWith("../") || posix.isAbsolute(projectRel)) continue;
+        out.push(projectRel);
+      }
+    }
+    return out.length > 0 ? [...new Set(out)] : null;
+  };
 }
 
 /** A workspace package that a project imports by name. */
@@ -275,21 +408,36 @@ export interface ImportedPackage {
 }
 
 /** Resolves bare imports of workspace packages, as seen from one project. */
-export class WorkspaceModules {
+class WorkspaceModules {
   private readonly byName = new Map<string, { dir: string; pkg: PackageJson }>();
+  private readonly nested: string[];
 
   constructor(
     readonly workspace: Workspace,
     /** Absolute root of the importing project. */
     readonly projectRoot: string,
     /** Directories (relative to `projectRoot`) of nested projects with their own config: scanned as those projects, not as part of this one. */
-    private readonly nested: string[] = [],
+    nested: string[] = [],
   ) {
+    const allNested = new Set(nested);
+    const checkedDirs = new Set<string>();
     for (const p of workspace.packages) {
+      const rel = toPosix(relative(projectRoot, join(workspace.root, p.dir)));
+      if (rel !== "" && !rel.startsWith("..") && !posix.isAbsolute(rel)) {
+        if (p.hasConfig) allNested.add(rel);
+        const parts = rel.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          const prefix = parts.slice(0, i).join("/");
+          if (checkedDirs.has(prefix)) continue;
+          checkedDirs.add(prefix);
+          if (existsSync(join(projectRoot, prefix, CONFIG_FILE))) allNested.add(prefix);
+        }
+      }
       if (!p.name || this.byName.has(p.name)) continue;
-      const pkg = readJson(join(workspace.root, p.dir, "package.json"));
+      const pkg = readJson(join(workspace.root, p.dir, "package.json")) as PackageJson | null;
       if (pkg) this.byName.set(p.name, { dir: p.dir, pkg });
     }
+    this.nested = [...allNested];
   }
 
   /** The workspace package that a bare specifier names, or null. */
@@ -306,6 +454,8 @@ export class WorkspaceModules {
     return { root, inProject, candidates: entryCandidates(hit.pkg, parts.subpath) };
   }
 }
+
+export type { WorkspaceModules };
 
 /** Workspace import resolution for a project root, or null when it is not in a workspace. */
 export function workspaceModules(projectRoot: string, nested: () => string[] = () => []): WorkspaceModules | null {

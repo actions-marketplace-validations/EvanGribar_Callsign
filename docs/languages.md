@@ -26,7 +26,7 @@ unsupported instead of guessing.
 
 ### Python and Go (one command, no `package.json` required)
 
-You do not need npm or a `package.json` in your Python or Go repository (Node.js 22.12+ is only
+You do not need npm or a `package.json` in your Python or Go repository (Node.js ^22.18.0 or >=24.11.0 is only
 needed on the machine to run the installer and the local CLI). From the project root:
 
 ```bash
@@ -69,7 +69,7 @@ included when it has the most files or when no native language was found. It pri
 ```text
 Languages:
   ✓ Python: 41 files, errors get codes
-  ✓ Rust: 3 files, callsign:failure marks
+  - Rust: 3 files, callsign:failure marks (not covered: annotations only; add its glob to "include" to register callsign:failure marks in Rust)
 ```
 
 To add a language by hand, add its extensions to `include` in `callsign.config.json`:
@@ -121,25 +121,29 @@ is not taken to be the built-in of the same name.
 ## Runtime libraries
 
 Each library is small, has no dependencies and offers the same functions as
-`@callsign/runtime`: identify an error, read its code (directly or through its causes), make an
-incident ID, build RFC 9457 problem details and log attributes. Codes are attached without
-changing the error's type, message or stack.
+`@callsign/runtime`: identify an error, read its code (directly or through its causes and
+multi-error containers), make an incident ID, build RFC 9457 problem details and log attributes.
+Codes are attached without changing the error's type, message or stack. All runtimes ignore empty
+string codes without locking the error, enforce first-code-wins for non-empty codes, bound
+traversal to depth 10 with cycle protection, and are verified against the shared conformance
+vectors in `spec/conformance/runtime-contract.json`.
 
-| Language | Read the code | Through causes |
+| Language | Read the code | Through causes and multi-error containers |
 |---|---|---|
-| Python | `get_error_code(err)` | `find_error_code(err)` follows `__cause__` and `__context__` |
-| Go | `callsign.GetErrorCode(err)` | `callsign.FindErrorCode(err)` follows `Unwrap()`, including joined errors; works with `errors.Is` and `errors.As` |
+| Python | `get_error_code(err)` | `find_error_code(err)` follows `__cause__`, unsuppressed `__context__`, and `BaseExceptionGroup.exceptions` |
+| Go | `callsign.GetErrorCode(err)` | `callsign.FindErrorCode(err)` follows `Unwrap() error` and `Unwrap() []error` (joined errors); works with `errors.Is` and `errors.As` |
 | Java, Kotlin | `Callsign.getErrorCode(e)` | `Callsign.findErrorCode(e)` follows `getCause()` |
-| C# | `Callsign.GetErrorCode(e)` | `Callsign.FindErrorCode(e)` follows `InnerException` and `AggregateException` |
+| C# | `Callsign.GetErrorCode(e)` | `Callsign.FindErrorCode(e)` follows `InnerException` and `AggregateException.InnerExceptions` |
 | PHP | `\Callsign\get_error_code($e)` | `\Callsign\find_error_code($e)` follows `getPrevious()` |
 | Ruby | `Callsign.get_error_code(e)` | `Callsign.find_error_code(e)` follows `cause` |
 
 Python and Go runtimes install directly from the GitHub release (wheel URL or `go get` above);
-the remaining five libraries live in [`runtimes/`](../runtimes) in this repository and are not yet
-published to Maven Central, NuGet, Packagist or RubyGems. Depend on those from a checkout of this
-repository (`mvn install` in `runtimes/jvm`, a `ProjectReference`, a Composer `path` repository,
-`gem build`) or by copying the single source file into your project. The examples in
-[`runtimes/examples`](../runtimes/examples) show each one wired up.
+the remaining four libraries (covering five languages, since Java and Kotlin share `runtimes/jvm`)
+live in [`runtimes/`](../runtimes) in this repository and are not yet published to Maven Central,
+NuGet, Packagist or RubyGems. Depend on those from a checkout of this repository (`mvn install` in
+`runtimes/jvm`, a `ProjectReference`, a Composer `path` repository, `gem build`) or by copying the
+single source file into your project. The examples in [`runtimes/examples`](../runtimes/examples)
+show each one wired up.
 
 ## How it is tested
 

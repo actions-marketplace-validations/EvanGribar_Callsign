@@ -5,7 +5,7 @@ set Callsign up. Without an agent, one command installs Callsign from a GitHub r
 your project. You can also do each step yourself. Callsign is
 **not** on the npm registry, so `npm install @callsign/cli` will not work.
 
-Requires Node.js 22.12 or newer.
+Requires Node.js ^22.18.0 or >=24.11.0.
 
 ## What gets installed
 
@@ -38,7 +38,7 @@ agent uses Callsign after that.
 ## Option 2: one command
 
 From your project folder (JavaScript/TypeScript with `package.json`, or Python/Go without one),
-with Node.js 22.12 or newer. Every release attaches `callsign-install.mjs`. Take the version from
+with Node.js ^22.18.0 or >=24.11.0. Every release attaches `callsign-install.mjs`. Take the version from
 the [releases page](https://github.com/EvanGribar/Callsign/releases), where `SHA256SUMS` also lists
 the installer's hash.
 
@@ -182,6 +182,23 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 ## Removing Callsign
 
-Uninstalling the packages leaves `identify(...)` calls in your source, which need the runtime. To
-remove Callsign completely, replace each `identify(<error>, "CODE")` with `<error>`, remove the
-`@callsign/runtime` imports, and delete `callsign.config.json` and `.callsign/`.
+Run `callsign eject --dry-run` to preview every `identify(...)` unwrap, runtime import removal,
+setup artifact deletion, and manual follow-up before changing any files, then run `callsign eject`
+to apply the changes:
+
+```bash
+npx --no -- callsign eject --dry-run
+npx --no -- callsign eject
+```
+
+`callsign eject` unwraps `identify(...)` calls across JavaScript/TypeScript and all supported
+native languages, removes Callsign runtime imports (preserving mixed imports for any other runtime
+helpers and listing them as manual follow-ups), removes `callsign.config.json`, `.callsign/`,
+`.github/workflows/callsign.yml` (when it contains no custom non-Callsign jobs), and strips the
+`## Error codes (Callsign)` section from `AGENTS.md` or `CLAUDE.md`. Use `--keep-artifacts` to
+keep config and setup files, or `--remove-comments` to also remove `callsign:failure` and
+`callsign-ignore` comments.
+
+After reviewing the git diff, uninstall the CLI and runtime packages using the package manager
+commands printed by `callsign eject` (for example, `npm uninstall @callsign/runtime @callsign/cli`).
+

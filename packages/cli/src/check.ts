@@ -1,10 +1,14 @@
+import { createHash } from "node:crypto";
 import { exposureReport } from "./exposure.js";
 import { summarizeThrows, type ThrowSummary } from "./throws.js";
-import { changedFiles, type ChangedFiles } from "./changed.js";
-import { BaselineError, baselinePath, compareBaseline, readBaseline } from "./baseline.js";
+import { changedFiles, stagedFiles, type ChangedFiles, type StagedFiles } from "./changed.js";
+import { matchesTargetPaths, resolveTargetPaths } from "./target-paths.js";
+import { BaselineError, baselinePath, compareBaseline, readBaseline, updateBaseline } from "./baseline.js";
 import { CONFIG_FILE, type Enforcement, type LoadedConfig } from "./config.js";
+import { generate, PROVISIONAL_NOTICE, type GenerateResult } from "./generate.js";
 import { fixHint, type FixHint } from "./hints.js";
 import { compareWithBase, findReuses, readBaseRegistry, retiredHistory } from "./integrity.js";
+import { recover } from "./recover.js";
 import { emptyRegistry, findDuplicates, readRegistry, reconcile, registryPath, type Registry, type RegistryChange } from "./registry.js";
 import { scanProject, type AmbiguousSite, type ErrorSite, type ScanResult } from "./scan.js";
 import { splitSites } from "./sites.js";
@@ -63,11 +67,37 @@ type Issue = Omit<CheckIssue, "fix">;
  */
 export type CheckScope =
   | { mode: "full"; base: string | null; fallbackReason: string | null }
-  | { mode: "changed"; base: string; changedFiles: string[]; hiddenIssues: number };
+  | { mode: "changed"; base: string; changedFiles: string[]; hiddenIssues: number }
+  | { mode: "staged"; stagedFiles: string[]; hiddenIssues: number }
+  | { mode: "paths"; paths: string[]; hiddenIssues: number };
+
+export interface AppliedFix {
+  action: "restore-registry-history" | "generate" | "prune-baseline";
+  command: string;
+  summary: string;
+  dryRun: boolean;
+  /** Present in workspace results to identify which project was fixed. */
+  workspace?: string;
+}
+
+export interface CheckFixPreview {
+  assigned: GenerateResult["assigned"];
+  recoded: GenerateResult["recoded"];
+  recodedReused: GenerateResult["recodedReused"];
+  provisional: boolean;
+  provisionalNotice: string | null;
+}
+
+export interface CheckFixOptions {
+  /** Apply unsafe fixes (fixable duplicate identifiers and reused retired codes) alongside safe fixes. */
+  unsafe?: boolean;
+  /** Preview planned fixes without writing any files. */
+  dryRun?: boolean;
+}
 
 export interface CheckResult {
   ok: boolean;
-  /** True when every issue can be fixed by running `callsign generate` alone. */
+  /** True when every reported issue can be fixed by safe remediation actions (`callsign check --fix`). */
   autoFixable: boolean;
   issues: CheckIssue[];
   summary: { filesAnalyzed: number; errorLocations: number; identified: number; ambiguous: number; throws: ThrowSummary };
@@ -80,11 +110,132 @@ export interface CheckResult {
   baseline: { file: string; entries: number; covered: number; stale: number } | null;
   /** Set with `--base`: the revision the registry history was compared with (null otherwise). */
   integrity: { base: string; commit: string | null; compared: boolean } | null;
+  /** Present with `--fix`: remediation actions applied (or planned when `--dry-run`) in execution order. */
+  appliedFixes?: AppliedFix[];
+  /** Present with `--fix --dry-run`: true when no files were written. */
+  dryRun?: boolean;
+  /** Present with `--fix --dry-run` when generate would mint provisional preview codes. */
+  provisional?: boolean;
+  /** Present with `--fix --dry-run` when generate would mint provisional preview codes. */
+  provisionalNotice?: string | null;
+  /** Present with `--fix --dry-run` when generate would assign or recode identifiers. */
+  preview?: CheckFixPreview;
+}
+
+export interface CheckTruncated {
+  totalIssues: number;
+  omittedIssues: number;
+  countsByType: Record<string, number>;
+}
+
+export type CompactCheckIssue = Omit<CheckIssue, "fix"> & {
+  /** Reference into top-level `fixes` when `--compact` is enabled. */
+  fixKey: string;
+};
+
+export type CompactCheckResult = Omit<CheckResult, "issues"> & {
+  issues: CompactCheckIssue[];
+  fixes: Record<string, FixHint>;
+  truncated?: CheckTruncated;
+};
+
+/**
+ * Trim `issues` to at most `maxIssues` entries and summarize the omitted issues by type.
+ * Returns `truncated` only when at least one issue was omitted.
+ */
+export function truncateIssues<T extends { type: string }>(
+  issues: T[],
+  maxIssues?: number,
+): { issues: T[]; truncated?: CheckTruncated } {
+  if (maxIssues === undefined || issues.length <= maxIssues) {
+    return { issues };
+  }
+  const kept = issues.slice(0, maxIssues);
+  const omitted = issues.slice(maxIssues);
+  const counts = new Map<string, number>();
+  for (const issue of omitted) {
+    counts.set(issue.type, (counts.get(issue.type) ?? 0) + 1);
+  }
+  const countsByType: Record<string, number> = {};
+  for (const type of [...counts.keys()].sort()) {
+    countsByType[type] = counts.get(type)!;
+  }
+  return {
+    issues: kept,
+    truncated: {
+      totalIssues: issues.length,
+      omittedIssues: omitted.length,
+      countsByType,
+    },
+  };
+}
+
+/**
+ * Deduplicate `fix` objects across emitted issues into a top-level `fixes` map keyed by
+ * deterministic fix keys, replacing each issue's inline `fix` with `fixKey`.
+ */
+export function deduplicateFixes<
+  T extends { fix: { action: string; command: string | null; autoFixable: boolean; instructions: string } },
+>(issues: T[]): { issues: (Omit<T, "fix"> & { fixKey: string })[]; fixes: Record<string, T["fix"]> } {
+  const bySignature = new Map<string, T["fix"]>();
+  const signaturesByAction = new Map<string, Set<string>>();
+  const issueSignatures: string[] = [];
+
+  for (const issue of issues) {
+    const { fix } = issue;
+    const sig = JSON.stringify([fix.action, fix.command, fix.autoFixable, fix.instructions]);
+    issueSignatures.push(sig);
+    if (!bySignature.has(sig)) {
+      bySignature.set(sig, fix);
+      let set = signaturesByAction.get(fix.action);
+      if (!set) {
+        set = new Set<string>();
+        signaturesByAction.set(fix.action, set);
+      }
+      set.add(sig);
+    }
+  }
+
+  const keyBySignature = new Map<string, string>();
+  const fixes: Record<string, T["fix"]> = {};
+  for (const [sig, fix] of bySignature) {
+    const actionSigs = signaturesByAction.get(fix.action)!;
+    const key =
+      actionSigs.size === 1
+        ? fix.action
+        : `${fix.action}#${createHash("sha256").update(sig).digest("hex").slice(0, 8)}`;
+    keyBySignature.set(sig, key);
+    fixes[key] = fix;
+  }
+
+  const compactIssues = issues.map((issue, idx) => {
+    const { fix: _fix, ...rest } = issue;
+    return { ...rest, fixKey: keyBySignature.get(issueSignatures[idx]!)! };
+  });
+
+  return { issues: compactIssues, fixes };
+}
+
+/** Format a single-project `CheckResult` for `--json` output with optional `--compact` and `--max-issues`. */
+export function formatCheckJson(
+  result: CheckResult,
+  options: { compact?: boolean; maxIssues?: number } = {},
+): (CheckResult & { truncated?: CheckTruncated }) | CompactCheckResult {
+  const { issues: kept, truncated } = truncateIssues(result.issues, options.maxIssues);
+  if (options.compact) {
+    const { issues, fixes } = deduplicateFixes(kept);
+    return { ...result, issues, fixes, ...(truncated ? { truncated } : {}) };
+  }
+  return { ...result, issues: kept, ...(truncated ? { truncated } : {}) };
 }
 
 export interface CheckOptions {
   /** Only report issues in files changed since this git revision (`true` = since HEAD). */
   changed?: string | true;
+  /** Only report issues in files staged in the git index. */
+  staged?: boolean;
+  /** Only report issues in the given project-relative files or directories. */
+  paths?: string[];
   /** How to treat ambiguous locations. Defaults to `enforcement` in callsign.config.json. */
   enforcement?: Enforcement;
   /**
@@ -96,6 +247,10 @@ export interface CheckOptions {
   allowIdentifierChanges?: boolean;
   /** With `changed`: the answer already computed for this project (a workspace asks git once per repository). */
   changedResult?: ChangedFiles;
+  /** With `staged`: the answer already computed for this project (a workspace asks git once per repository). */
+  stagedResult?: StagedFiles;
+  /** Already-resolved project-relative target paths (internal, used by workspace routing). */
+  resolvedPaths?: string[];
 }
 
 /** Issue types that make the whole result unreliable, so `--changed` always reports them. */
@@ -123,13 +278,133 @@ export async function check(loaded: LoadedConfig, options: CheckOptions = {}): P
   return (await checkProject(loaded, options)).result;
 }
 
+/**
+ * Run `check`, apply applicable remediation actions in deterministic order
+ * (1. recover registry history from `--base`, 2. `generate` with optional `--unsafe`,
+ * 3. `baseline --prune`), then re-run `check` when files were modified.
+ */
+export async function checkAndFix(loaded: LoadedConfig, options: CheckOptions & CheckFixOptions = {}): Promise<CheckResult> {
+  const dryRun = Boolean(options.dryRun);
+  const unsafe = Boolean(options.unsafe);
+  const initial = await check(loaded, options);
+  const appliedFixes: AppliedFix[] = [];
+  let preview: CheckFixPreview | undefined;
+  const hasParseError = initial.issues.some((i) => i.type === "parse-error");
+
+  if (!hasParseError) {
+    // 1. Recover registry history when --base is a valid revision.
+    const recoverIssue = initial.issues.find((i) => i.fix.action === "restore-registry-history" && i.fix.autoFixable);
+    if (recoverIssue && options.base !== undefined) {
+      const r = await recover(loaded, { from: [options.base], dryRun });
+      if (r.problems.length === 0 && (r.recovered.length > 0 || r.registry.changed)) {
+        appliedFixes.push({
+          action: "restore-registry-history",
+          command: recoverIssue.fix.command ?? `callsign recover --from ${options.base} --json`,
+          summary: `${r.recovered.length} codes ${dryRun ? "would be recovered" : "recovered"} from ${options.base}`,
+          dryRun,
+        });
+      }
+    }
+
+    // 2. Run generate (with fixDuplicates / fixReused when --unsafe is enabled).
+    const needsGenerate =
+      initial.issues.some((i) => i.fix.action === "generate") ||
+      (unsafe && initial.issues.some((i) => i.type === "duplicate-identifier" || i.type === "retired-code-reused"));
+    if (needsGenerate) {
+      const r = await generate(loaded, { dryRun, fixDuplicates: unsafe, fixReused: unsafe });
+      if (r.problems.length === 0 && (r.assigned.length > 0 || r.recoded.length > 0 || r.recodedReused.length > 0 || r.registry.changed)) {
+        const parts: string[] = [];
+        if (r.assigned.length > 0 || (r.recoded.length === 0 && r.recodedReused.length === 0)) {
+          parts.push(`${r.assigned.length} identifiers ${dryRun ? "would be generated" : "generated"}`);
+        }
+        if (r.recoded.length > 0) {
+          parts.push(`${r.recoded.length} duplicate ${r.recoded.length === 1 ? "copy" : "copies"} ${dryRun ? "would be recoded" : "recoded"}`);
+        }
+        if (r.recodedReused.length > 0) {
+          parts.push(`${r.recodedReused.length} reused retired ${r.recodedReused.length === 1 ? "code" : "codes"} ${dryRun ? "would be recoded" : "recoded"}`);
+        }
+        parts.push(`registry ${r.registry.changed ? (dryRun ? "would be updated" : "updated") : "unchanged"}`);
+        const cmdParts = ["callsign generate"];
+        if (unsafe && r.recoded.length > 0) cmdParts.push("--fix-duplicates");
+        if (unsafe && r.recodedReused.length > 0) cmdParts.push("--fix-reused");
+        cmdParts.push("--json");
+        appliedFixes.push({
+          action: "generate",
+          command: cmdParts.join(" "),
+          summary: parts.join(", "),
+          dryRun,
+        });
+        if (dryRun) {
+          preview = {
+            assigned: r.assigned,
+            recoded: r.recoded,
+            recodedReused: r.recodedReused,
+            provisional: r.provisional,
+            provisionalNotice: r.provisional ? PROVISIONAL_NOTICE : null,
+          };
+        }
+      }
+    }
+
+    // 3. Prune stale baseline entries.
+    const needsPrune = initial.issues.some((i) => i.fix.action === "prune-baseline");
+    if (needsPrune) {
+      const r = await updateBaseline(loaded, { prune: true, dryRun });
+      if (r.removed.length > 0 || r.changed) {
+        appliedFixes.push({
+          action: "prune-baseline",
+          command: "callsign baseline --prune --json",
+          summary: `${r.removed.length} stale baseline ${r.removed.length === 1 ? "entry" : "entries"} ${dryRun ? "would be removed" : "removed"}`,
+          dryRun,
+        });
+      }
+    }
+  }
+
+  if (dryRun) {
+    return {
+      ...initial,
+      appliedFixes,
+      dryRun: true,
+      ...(preview ? { provisional: preview.provisional, provisionalNotice: preview.provisionalNotice, preview } : {}),
+    };
+  }
+  if (appliedFixes.length === 0) {
+    return { ...initial, appliedFixes };
+  }
+  const after = await check(loaded, options);
+  return { ...after, appliedFixes };
+}
+
+export interface CheckProjectOptions extends CheckOptions {
+  /** Retain each file's full source string on `FileScan.source` when running a fresh scan. */
+  includeSource?: boolean;
+  /** Internal: reuse a precomputed scan snapshot when no source files changed since it was taken. */
+  scan?: ScanResult;
+}
+
+export type CheckProjectResult = {
+  result: CheckResult;
+  scan: ScanResult;
+  registry: Registry | null;
+  exposure?: Awaited<ReturnType<typeof exposureReport>>;
+};
+
 /** `check`, also returning the scan and registry it read (so `manifest` does not read them twice). */
 export async function checkProject(
   loaded: LoadedConfig,
-  options: CheckOptions = {},
-): Promise<{ result: CheckResult; scan: ScanResult; registry: Registry | null; exposure?: Awaited<ReturnType<typeof exposureReport>> }> {
+  options: CheckProjectOptions = {},
+): Promise<CheckProjectResult> {
   const { namespace } = loaded.config;
-  const scan = await scanProject(loaded);
+  // Validate positional paths against the project boundary before scanning.
+  const targetPaths =
+    options.resolvedPaths !== undefined
+      ? options.resolvedPaths
+      : options.paths !== undefined
+        ? resolveTargetPaths(loaded.root, options.paths)
+        : undefined;
+  const includeSource = options.includeSource ?? loaded.config.exposure === "strict";
+  const scan = options.scan ?? await scanProject(loaded, { includeSource });
   const sites = splitSites(scan, namespace);
   const issues = sourceIssues(scan, sites, namespace);
   const enforcement = options.enforcement ?? loaded.config.enforcement;
@@ -152,14 +427,18 @@ export async function checkProject(
   const registryFile = normalizeRelPosix(loaded.config.registry);
   const baselineFile = normalizeRelPosix(loaded.config.baseline);
   const { reported, scope } =
-    options.changed === undefined
-      ? { reported: issues, scope: FULL }
-      : limitToChanged(loaded, issues, options.changed, registryFile, baselineFile, options.changedResult);
+    options.changed !== undefined
+      ? limitToChanged(loaded, issues, options.changed, registryFile, baselineFile, options.changedResult)
+      : options.staged
+        ? limitToStaged(loaded, issues, registryFile, baselineFile, options.stagedResult)
+        : targetPaths !== undefined
+          ? limitToPaths(issues, targetPaths, registryFile, baselineFile)
+          : { reported: issues, scope: FULL };
 
-  const withFixes = reported.map((i) => ({ ...i, fix: fixHint(i, { registryFile, baselineFile, base: options.base }) }));
+  const withFixes = reported.map((i) => ({ ...i, fix: fixHint(i, { registryFile, baselineFile, configFile: CONFIG_FILE, base: options.base }) }));
   const result: CheckResult = {
     ok: withFixes.length === 0,
-    autoFixable: withFixes.length > 0 && withFixes.every((i) => i.fix.autoFixable && i.fix.action === "generate"),
+    autoFixable: withFixes.length > 0 && withFixes.every((i) => i.fix.autoFixable),
     issues: withFixes,
     summary: {
       filesAnalyzed: scan.files.length,
@@ -233,7 +512,7 @@ function sourceIssues(scan: ScanResult, { valid, invalid, missing }: ReturnType<
       file: s.file,
       line: s.line,
       code: s.code!,
-      message: `Invalid identifier ${s.code} (expected ${namespace}-XXXXXXXX)`,
+      message: s.code ? `Invalid identifier ${s.code} (expected ${namespace}-XXXXXXXX)` : `Invalid identifier (expected a static ${namespace}-XXXXXXXX string literal)`,
     });
   }
   for (const d of findDuplicates(valid)) {
@@ -358,5 +637,67 @@ function limitToChanged(
   return {
     reported,
     scope: { mode: "changed", base: changed.base, changedFiles: changed.files, hiddenIssues: issues.length - reported.length },
+  };
+}
+
+/** `check --staged`: keep issues in files staged in the git index, or fall back to full and say why. */
+function limitToStaged(
+  loaded: LoadedConfig,
+  issues: Issue[],
+  registryFile: string,
+  baselineFile: string,
+  known?: StagedFiles,
+): { reported: Issue[]; scope: CheckScope } {
+  const staged = known ?? stagedFiles(loaded.root);
+  if (!staged.ok) return { reported: issues, scope: { mode: "full", base: null, fallbackReason: staged.reason } };
+  if (staged.files.includes(CONFIG_FILE)) {
+    return { reported: issues, scope: { mode: "full", base: null, fallbackReason: `${CONFIG_FILE} is staged` } };
+  }
+  if (staged.files.includes(baselineFile)) {
+    return { reported: issues, scope: { mode: "full", base: null, fallbackReason: `${baselineFile} is staged` } };
+  }
+  const files = new Set(staged.files);
+  const registryChanged = files.has(registryFile);
+  const reported = issues.filter(
+    (i) =>
+      ALWAYS_REPORTED.has(i.type) ||
+      (registryChanged && i.type === "registry-out-of-date") ||
+      i.file === undefined ||
+      files.has(i.file),
+  );
+  return {
+    reported,
+    scope: { mode: "staged", stagedFiles: staged.files, hiddenIssues: issues.length - reported.length },
+  };
+}
+
+/** `check [paths...]`: keep issues in targeted files/directories, or fall back to full on config/baseline targets. */
+function limitToPaths(
+  issues: Issue[],
+  targets: string[],
+  registryFile: string,
+  baselineFile: string,
+): { reported: Issue[]; scope: CheckScope } {
+  if (matchesTargetPaths(CONFIG_FILE, targets)) {
+    return { reported: issues, scope: { mode: "full", base: null, fallbackReason: `${CONFIG_FILE} was targeted` } };
+  }
+  if (matchesTargetPaths(baselineFile, targets)) {
+    return { reported: issues, scope: { mode: "full", base: null, fallbackReason: `${baselineFile} was targeted` } };
+  }
+  const registryTargeted = matchesTargetPaths(registryFile, targets);
+  const reported = issues.filter(
+    (i) =>
+      ALWAYS_REPORTED.has(i.type) ||
+      (registryTargeted && i.type === "registry-out-of-date") ||
+      i.file === undefined ||
+      matchesTargetPaths(i.file, targets),
+  );
+  return {
+    reported,
+    scope: {
+      mode: "paths",
+      paths: targets.map((t) => (t === "" ? "." : t)),
+      hiddenIssues: issues.length - reported.length,
+    },
   };
 }

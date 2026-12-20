@@ -10,8 +10,10 @@ import { loadRegistry, parseRegistryText, registryPath, type Registry } from "./
 import { normalizeRelPosix } from "./util.js";
 import { relative, sep, isAbsolute } from "node:path";
 
+import { CURRENT } from "./constants.js";
+
 /** The value that names the registry in the working tree. */
-export const CURRENT = "current";
+export { CURRENT };
 
 export interface DiffEntry {
   file: string;
@@ -96,13 +98,17 @@ function resolveCommit(root: string, ref: string): string | null {
   }
 }
 
+function isManifestPath(ref: string): boolean {
+  return /\.json$/i.test(ref);
+}
+
 /**
  * Read one side. `current` is the working-tree registry; a manifest file or a
  * release with a manifest comes next; anything else is tried as a git revision,
  * whose committed registry is read. `mergeBase` compares against the point
  * where HEAD branched off, like `check --changed`.
  */
-function readSide(loaded: LoadedConfig, ref: string, mergeBase: boolean): Side {
+function readSide(loaded: LoadedConfig, ref: string, mergeBase: boolean, manifestRoot: string = loaded.root): Side {
   const root = loaded.root;
   const regRel = normalizeRelPosix(loaded.config.registry);
   if (ref === CURRENT) {
@@ -110,14 +116,16 @@ function readSide(loaded: LoadedConfig, ref: string, mergeBase: boolean): Side {
     return fromRegistry(source, loadRegistry(registryPath(root, loaded.config.registry)));
   }
 
+  const jsonPath = isManifestPath(ref);
+  const boundaryRoot = jsonPath && isAbsolute(ref) ? manifestRoot : root;
   let manifestPath: string | null = null;
   try {
-    manifestPath = locateManifest(root, ref);
+    manifestPath = locateManifest(boundaryRoot, ref, { versionOnly: !jsonPath });
   } catch (err) {
     if (!(err instanceof ManifestFileError)) throw err;
   }
   if (manifestPath) {
-    const m = readManifest(manifestPath);
+    const m = readManifest(manifestPath, boundaryRoot);
     const errors = new Map<string, DiffEntry>();
     for (const [code, e] of Object.entries(m.errors)) errors.set(code, entry(e));
     return {
@@ -159,9 +167,10 @@ const RELOCATION: DiffField[] = ["file", "symbol"];
 const MODIFICATION: DiffField[] = ["kind", "message"];
 
 /** Compare two sides. `to` defaults to the registry in the working tree. */
-export function diff(loaded: LoadedConfig, fromRef: string, toRef: string = CURRENT): DiffResult {
-  const to = readSide(loaded, toRef, false);
-  const from = readSide(loaded, fromRef, toRef === CURRENT && fromRef !== CURRENT);
+export function diff(loaded: LoadedConfig, fromRef: string, toRef: string = CURRENT, options: { manifestRoot?: string } = {}): DiffResult {
+  const manifestRoot = options.manifestRoot ?? loaded.root;
+  const to = readSide(loaded, toRef, false, manifestRoot);
+  const from = readSide(loaded, fromRef, toRef === CURRENT && fromRef !== CURRENT, manifestRoot);
   const result: DiffResult = {
     from: from.source,
     to: to.source,
@@ -200,12 +209,12 @@ export function diff(loaded: LoadedConfig, fromRef: string, toRef: string = CURR
   return result;
 }
 
-export function hasChanges(r: DiffResult): boolean {
+function hasChanges(r: DiffResult): boolean {
   return r.added.length + r.retired.length + r.relocated.length + r.modified.length > 0;
 }
 
 /** A short label for one side, e.g. `release 1.2.0`, `main (3f2a9c1b2d4e)`, `working tree`. */
-export function describeSource(s: DiffSource): string {
+function describeSource(s: DiffSource): string {
   if (s.type === "current") return "working tree";
   if (s.type === "manifest") return `release ${s.release}`;
   return s.commit && !s.commit.startsWith(s.ref) ? `${s.ref} (${s.commit.slice(0, 12)})` : s.ref.slice(0, 12);
@@ -309,4 +318,21 @@ export function formatMarkdown(r: DiffResult): string {
     r.modified.map((c) => `| \`${c.code}\` | ${code(where(c.to))} | ${code(c.changed.map((f) => fieldChange(c, f)).join("; "))} |`),
   );
   return out.join("\n") + "\n";
+}
+
+export type WorkspaceMarkdownEntry = { dir: string; namespace: string } & (
+  | DiffResult
+  | { skipped: { message: string } }
+);
+
+/** GitHub-flavored Markdown for a workspace diff (one section per project). */
+export function formatWorkspaceMarkdown(entries: readonly WorkspaceMarkdownEntry[]): string {
+  return entries
+    .map((entry) => {
+      const label = entry.dir === "." ? "Workspace root" : cell(entry.dir);
+      const ns = cell(entry.namespace);
+      const body = "skipped" in entry ? `Skipped: ${cell(entry.skipped.message)}\n` : formatMarkdown(entry);
+      return `### ${label} (${ns})\n\n${body}`;
+    })
+    .join("\n");
 }

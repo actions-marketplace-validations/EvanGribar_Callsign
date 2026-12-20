@@ -2,6 +2,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
+import { BoundaryError, isInsideRoot, isSymlink } from "./boundary.js";
 import { git } from "./changed.js";
 import { checkProject, type CheckIssue } from "./check.js";
 import type { LoadedConfig } from "./config.js";
@@ -9,14 +10,14 @@ import { CODE_PATTERN, NAMESPACE_PATTERN } from "./ids.js";
 import { emptyRegistry } from "./registry.js";
 import { formatIssues, versionProblem } from "./util.js";
 
-const manifestSchema = z.object({
+const manifestSchema = z.strictObject({
   schemaVersion: z.union([z.literal(1), z.literal(2)]),
   namespace: z.string().regex(NAMESPACE_PATTERN, "invalid namespace format"),
   release: z.string().min(1),
   commit: z.string().nullable(),
   errors: z.record(
     z.string().regex(CODE_PATTERN, "invalid identifier format"),
-    z.object({
+    z.strictObject({
       /** Absent for errors; `failure-site` for an explicit failure mark (manifest schemaVersion 2). */
       type: z.literal("failure-site").optional(),
       file: z.string(),
@@ -24,9 +25,9 @@ const manifestSchema = z.object({
       symbol: z.string().nullable(),
       kind: z.string().nullable(),
       message: z.string().nullable(),
-    }).strict(),
+    }),
   ),
-}).strict();
+});
 
 export type ManifestFile = z.output<typeof manifestSchema>;
 
@@ -82,7 +83,8 @@ function manifestCandidates(release: string): string[] {
   return versions.flatMap((v) => [`callsign-manifest-${v}.json`, `.callsign/manifests/${v}.json`, `.callsign/manifests/callsign-manifest-${v}.json`]);
 }
 
-function isFile(path: string): boolean {
+function isProjectFile(root: string, path: string): boolean {
+  if (!isInsideRoot(root, path) || isSymlink(path)) return false;
   try {
     return statSync(path).isFile();
   } catch {
@@ -92,7 +94,7 @@ function isFile(path: string): boolean {
 
 /**
  * Find a manifest from a file path or a release version. A value that names an
- * existing file (relative to the project root, or absolute) is read directly.
+ * existing file inside the project root is read directly.
  * Otherwise it is treated as a release and looked up in the usual places.
  */
 export function locateManifest(root: string, value: string, options: { versionOnly?: boolean } = {}): string {
@@ -103,12 +105,15 @@ export function locateManifest(root: string, value: string, options: { versionOn
     }
   } else {
     const direct = isAbsolute(value) ? value : resolvePath(root, value);
-    if (isFile(direct)) return direct;
+    if (!isInsideRoot(root, direct)) {
+      throw new BoundaryError(`Manifest path resolves outside the project root: ${value}`);
+    }
+    if (isProjectFile(root, direct)) return direct;
   }
   const tried = manifestCandidates(value);
   for (const rel of tried) {
     const path = join(root, rel);
-    if (isFile(path)) return path;
+    if (isProjectFile(root, path)) return path;
   }
   throw new ManifestFileError("manifest-not-found", `No manifest found for "${value}"`, [
     `Not a file, and none of these exist: ${tried.join(", ")}`,
@@ -116,7 +121,13 @@ export function locateManifest(root: string, value: string, options: { versionOn
   ]);
 }
 
-export function readManifest(path: string): ManifestFile {
+export function readManifest(path: string, root?: string): ManifestFile {
+  if (root !== undefined && !isInsideRoot(root, path)) {
+    throw new BoundaryError(`Manifest path resolves outside the project root: ${path}`);
+  }
+  if (isSymlink(path)) {
+    throw new BoundaryError(`Manifest path cannot be a symbolic link: ${path}`);
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(path, "utf8"));

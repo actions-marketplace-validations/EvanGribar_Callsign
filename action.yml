@@ -10,7 +10,7 @@ inputs:
     description: Project folder to check, relative to the repository root.
     default: "."
   enforcement:
-    description: "How to treat errors Callsign cannot prove: default, strict or baseline. Empty uses callsign.config.json."
+    description: "How to treat errors Callsign cannot prove: `strict` and `baseline` override `callsign.config.json`; empty and `default` use `callsign.config.json`."
     default: ""
   changed-only:
     description: "On pull requests, report only issues in files the pull request changed (`check --changed`). Pushes always check everything."
@@ -24,31 +24,25 @@ inputs:
   diff:
     description: "On pull requests, add `callsign diff` against the base branch to the job summary."
     default: "true"
+  annotations:
+    description: "Emit inline file and line pull request annotations on failed checks."
+    default: "true"
   comment:
     description: "Also post the diff as a pull request comment (updated in place). Needs `pull-requests: write`."
     default: "false"
   github-token:
-    description: Token used to post the comment.
+    description: "Token used to post the pull request comment. Defaults to `github.token` and is read only when `comment` is enabled."
     default: ${{ github.token }}
+  sarif-file:
+    description: "Optional path (relative to working-directory) to write a SARIF 2.1.0 report for GitHub Code Scanning."
+    default: ""
 
 outputs:
   ok:
     description: "`true` when callsign check passed."
-    value: ${{ steps.run.outputs.ok }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report (relative to the repository root), when `sarif-file` is set."
 
 runs:
-  using: composite
-  steps:
-    - id: run
-      shell: bash
-      run: node "$GITHUB_ACTION_PATH/action/run.mjs"
-      env:
-        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        INPUT_ENFORCEMENT: ${{ inputs.enforcement }}
-        INPUT_CHANGED_ONLY: ${{ inputs.changed-only }}
-        INPUT_REGISTRY_HISTORY: ${{ inputs.registry-history }}
-        INPUT_ALLOW_IDENTIFIER_CHANGES: ${{ inputs.allow-identifier-changes }}
-        INPUT_DIFF: ${{ inputs.diff }}
-        INPUT_COMMENT: ${{ inputs.comment }}
-        # The script reads it only when `comment` is on (true, 1 or yes, any case), and keeps it from the CLI and git.
-        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+  using: node24
+  main: action/run.mjs

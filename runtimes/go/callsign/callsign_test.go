@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -87,12 +89,92 @@ type panicky struct{}
 func (panicky) Error() string { return "p" }
 func (panicky) Unwrap() error { panic("no") }
 
+type countingBranchCycle struct {
+	children []error
+	calls    int
+}
+
+func (e *countingBranchCycle) Error() string { return "branch-cycle" }
+func (e *countingBranchCycle) Unwrap() []error {
+	e.calls++
+	return e.children
+}
+
+type nonComparableStructErr struct {
+	tags  []string
+	inner error
+}
+
+func (e nonComparableStructErr) Error() string { return "non-comparable-struct" }
+func (e nonComparableStructErr) Unwrap() error { return e.inner }
+
+type nonComparableInterfaceFieldErr struct {
+	meta  any
+	inner error
+}
+
+func (e nonComparableInterfaceFieldErr) Error() string { return "non-comparable-iface" }
+func (e nonComparableInterfaceFieldErr) Unwrap() error { return e.inner }
+
+type cyclicSliceErr []error
+
+func (e cyclicSliceErr) Error() string   { return "cyclic-slice" }
+func (e cyclicSliceErr) Unwrap() []error { return []error(e) }
+
+type cyclicMapErr map[string]error
+
+func (e cyclicMapErr) Error() string { return "cyclic-map" }
+func (e cyclicMapErr) Unwrap() []error {
+	out := make([]error, 0, len(e))
+	for _, v := range e {
+		out = append(out, v)
+	}
+	return out
+}
+
 func TestFindNeverLoopsOrPanics(t *testing.T) {
 	if _, ok := FindErrorCode(&selfLoop{}); ok {
 		t.Fatal("loop has no code")
 	}
 	if _, ok := FindErrorCode(panicky{}); ok {
 		t.Fatal("panicking Unwrap has no code")
+	}
+
+	// Branching cyclic Unwrap() []error must terminate in linear time (each node visited once).
+	a := &countingBranchCycle{}
+	b := &countingBranchCycle{}
+	a.children = []error{b, b, a}
+	b.children = []error{a, a, b}
+	if _, ok := FindErrorCode(a); ok {
+		t.Fatal("branching cycle has no code")
+	}
+	if a.calls != 1 || b.calls != 1 {
+		t.Fatalf("expected each cyclic node to be unwrapped once, got a=%d b=%d", a.calls, b.calls)
+	}
+
+	// Non-comparable error values must never panic and still unwrap to find codes.
+	ncStruct := nonComparableStructErr{tags: []string{"a", "b"}, inner: Identify(errors.New("inner"), code)}
+	if got, ok := FindErrorCode(ncStruct); !ok || got != code {
+		t.Fatalf("non-comparable struct FindErrorCode = (%q, %v), want %q", got, ok, code)
+	}
+	ncIface := nonComparableInterfaceFieldErr{meta: []int{1, 2}, inner: Identify(errors.New("inner"), code)}
+	if got, ok := FindErrorCode(ncIface); !ok || got != code {
+		t.Fatalf("non-comparable interface-field struct FindErrorCode = (%q, %v), want %q", got, ok, code)
+	}
+
+	// Non-comparable cyclic slice and map errors must exit cycles without panicking.
+	sliceCycle := make(cyclicSliceErr, 2)
+	sliceCycle[0] = sliceCycle
+	sliceCycle[1] = sliceCycle
+	if _, ok := FindErrorCode(sliceCycle); ok {
+		t.Fatal("cyclic slice error has no code")
+	}
+
+	mapCycle := cyclicMapErr{}
+	mapCycle["a"] = mapCycle
+	mapCycle["b"] = mapCycle
+	if _, ok := FindErrorCode(mapCycle); ok {
+		t.Fatal("cyclic map error has no code")
 	}
 }
 
@@ -140,5 +222,149 @@ func TestAttributes(t *testing.T) {
 	}
 	if len(Attributes(errors.New("x"))) != 0 {
 		t.Fatal("no attributes without a code")
+	}
+}
+
+type contractNode struct {
+	Code     *string        `json:"code"`
+	Cause    *contractNode  `json:"cause"`
+	Children []contractNode `json:"children"`
+}
+
+type runtimeContract struct {
+	MaxDepth      int `json:"maxDepth"`
+	IdentifyCases []struct {
+		ID    string `json:"id"`
+		Steps []struct {
+			Code             string  `json:"code"`
+			ExpectIdentified bool    `json:"expectIdentified"`
+			ExpectCode       *string `json:"expectCode"`
+		} `json:"steps"`
+	} `json:"identifyCases"`
+	FindCases []struct {
+		ID             string        `json:"id"`
+		Kind           string        `json:"kind"`
+		Requires       []string      `json:"requires"`
+		Node           *contractNode `json:"node"`
+		Depth          int           `json:"depth"`
+		LeafCode       string        `json:"leafCode"`
+		CycleType      string        `json:"cycleType"`
+		ExpectGetCode  *string       `json:"expectGetCode"`
+		ExpectFindCode *string       `json:"expectFindCode"`
+	} `json:"findCases"`
+}
+
+type multiSelfLoop struct{}
+
+func (e *multiSelfLoop) Error() string   { return "multi-loop" }
+func (e *multiSelfLoop) Unwrap() []error { return []error{e} }
+
+func buildContractError(n contractNode) error {
+	var err error
+	if len(n.Children) > 0 {
+		children := make([]error, len(n.Children))
+		for i, c := range n.Children {
+			children[i] = buildContractError(c)
+		}
+		err = errors.Join(children...)
+	} else if n.Cause != nil {
+		err = fmt.Errorf("wrap: %w", buildContractError(*n.Cause))
+	} else {
+		err = errors.New("err")
+	}
+	if n.Code != nil {
+		err = Identify(err, *n.Code)
+	}
+	return err
+}
+
+func TestSharedRuntimeContractVectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "conformance", "runtime-contract.json"))
+	if err != nil {
+		t.Fatalf("read runtime-contract.json: %v", err)
+	}
+	var contract runtimeContract
+	if err := json.Unmarshal(data, &contract); err != nil {
+		t.Fatalf("parse runtime-contract.json: %v", err)
+	}
+
+	capabilities := map[string]bool{
+		"multi-error":       true,
+		"cause-cycle":       true,
+		"multi-error-cycle": true,
+	}
+
+	for _, tc := range contract.IdentifyCases {
+		t.Run("identify/"+tc.ID, func(t *testing.T) {
+			err := errors.New(tc.ID)
+			for _, step := range tc.Steps {
+				err = Identify(err, step.Code)
+				if IsIdentified(err) != step.ExpectIdentified {
+					t.Fatalf("IsIdentified = %v, want %v", IsIdentified(err), step.ExpectIdentified)
+				}
+				got, ok := GetErrorCode(err)
+				if step.ExpectCode == nil {
+					if ok || got != "" {
+						t.Fatalf("GetErrorCode = (%q, %v), want none", got, ok)
+					}
+				} else if !ok || got != *step.ExpectCode {
+					t.Fatalf("GetErrorCode = (%q, %v), want %q", got, ok, *step.ExpectCode)
+				}
+			}
+		})
+	}
+
+	executed := 0
+	for _, tc := range contract.FindCases {
+		supported := true
+		for _, req := range tc.Requires {
+			if !capabilities[req] {
+				supported = false
+				break
+			}
+		}
+		if !supported {
+			continue
+		}
+		executed++
+		t.Run("find/"+tc.ID, func(t *testing.T) {
+			var err error
+			switch tc.Kind {
+			case "node":
+				err = buildContractError(*tc.Node)
+				gotGet, okGet := GetErrorCode(err)
+				if tc.ExpectGetCode == nil {
+					if okGet || gotGet != "" {
+						t.Fatalf("GetErrorCode = (%q, %v), want none", gotGet, okGet)
+					}
+				} else if !okGet || gotGet != *tc.ExpectGetCode {
+					t.Fatalf("GetErrorCode = (%q, %v), want %q", gotGet, okGet, *tc.ExpectGetCode)
+				}
+			case "depth-chain":
+				err = Identify(errors.New("leaf"), tc.LeafCode)
+				for i := 0; i < tc.Depth; i++ {
+					err = fmt.Errorf("wrap-%d: %w", i, err)
+				}
+			case "cycle":
+				if tc.CycleType == "cause" {
+					err = &selfLoop{}
+				} else {
+					err = &multiSelfLoop{}
+				}
+			default:
+				t.Fatalf("unknown kind %q", tc.Kind)
+			}
+			gotFind, okFind := FindErrorCode(err)
+			if tc.ExpectFindCode == nil {
+				if okFind || gotFind != "" {
+					t.Fatalf("FindErrorCode = (%q, %v), want none", gotFind, okFind)
+				}
+			} else if !okFind || gotFind != *tc.ExpectFindCode {
+				t.Fatalf("FindErrorCode = (%q, %v), want %q", gotFind, okFind, *tc.ExpectFindCode)
+			}
+		})
+	}
+	if executed == 0 {
+		t.Fatal("expected at least one conformance findCase to run")
 	}
 }

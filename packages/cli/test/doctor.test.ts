@@ -72,9 +72,57 @@ describe("doctor", () => {
     }
     const c = byId(r.json);
     expect(c.agents.fix.instructions).toContain("## Error codes (Callsign)");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign setup --ci none");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign context");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign check");
+    expect(c.agents.fix.instructions).not.toContain("provisional previews");
+    expect(c.agents.fix.instructions.length).toBeLessThan(500);
     expect(c.agents.fix.docs).toBe(`https://github.com/EvanGribar/Callsign/blob/v${VERSION}/docs/agents.md`);
     expect(c.cli.fix.instructions).toContain(`releases/tag/v${VERSION}`);
     expect(c.cli.fix.instructions).toContain(`callsign-cli-${VERSION}.tgz`);
+  });
+
+  it("adapts compact agents fix instructions to npm, pnpm, and .callsign/cli runners without embedding the full snippet", async () => {
+    // npm project without callsign.config.json falls back to suggested namespace
+    fx = fixture({ "package.json": JSON.stringify({ name: "@acme/billing-api" }), "src/a.ts": `export const x = 1;\n` }, null);
+    let c = byId((await fx.cli("doctor", "--json")).json);
+    expect(c.agents).toMatchObject({
+      status: "warn",
+      fix: { action: "add-agent-instructions", command: null, autoFixable: false, docs: `https://github.com/EvanGribar/Callsign/blob/v${VERSION}/docs/agents.md` },
+    });
+    expect(c.agents.fix.instructions).toContain("AGENTS.md");
+    expect(c.agents.fix.instructions).toContain("## Error codes (Callsign)");
+    expect(c.agents.fix.instructions).toContain("namespace BILLINGAPI");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign setup --ci none");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign context");
+    expect(c.agents.fix.instructions).toContain("npx --no -- callsign check");
+    expect(c.agents.fix.instructions).not.toContain("provisional previews");
+    expect(c.agents.fix.instructions.length).toBeLessThan(500);
+
+    // pnpm project with existing CLAUDE.md and configured namespace
+    fx.cleanup();
+    fx = fixture({ "package.json": JSON.stringify({ name: "app" }), "pnpm-lock.yaml": "", "CLAUDE.md": "# Notes\n", "src/a.ts": `export const x = 1;\n` }, { namespace: "PAY" });
+    c = byId((await fx.cli("doctor", "--json")).json);
+    expect(c.agents.fix.instructions).toContain("CLAUDE.md");
+    expect(c.agents.fix.instructions).toContain("namespace PAY");
+    expect(c.agents.fix.instructions).toContain("pnpm exec callsign setup --ci none");
+    expect(c.agents.fix.instructions).toContain("pnpm exec callsign context");
+    expect(c.agents.fix.instructions).toContain("pnpm exec callsign check");
+    expect(c.agents.fix.instructions).not.toContain("npx --no --");
+    expect(c.agents.fix.instructions).not.toContain("provisional previews");
+
+    // Non-JS project with .callsign/cli/callsign.js and invalid config (loaded === null)
+    fx.cleanup();
+    fx = fixture({ ".callsign/cli/callsign.js": "// stub\n", "pyproject.toml": '[project]\nname = "orders-svc"\n' }, { namespace: "lower" });
+    c = byId((await fx.cli("doctor", "--json")).json);
+    expect(c.config.status).toBe("fail");
+    expect(c.agents.status).toBe("warn");
+    expect(c.agents.fix.instructions).toContain("AGENTS.md");
+    expect(c.agents.fix.instructions).toContain("namespace ORDERSSVC");
+    expect(c.agents.fix.instructions).toContain("node .callsign/cli/callsign.js setup --ci none");
+    expect(c.agents.fix.instructions).toContain("node .callsign/cli/callsign.js context");
+    expect(c.agents.fix.instructions).toContain("node .callsign/cli/callsign.js check");
+    expect(c.agents.fix.instructions).not.toContain("npx --no --");
   });
 
   it("warns, without failing, on a project that has not set Callsign up", async () => {
@@ -105,7 +153,7 @@ describe("doctor", () => {
   it("--fix runs generate when that alone fixes check, and reports it", async () => {
     fx = installed({ "src/a.ts": `export function a() {\n  throw new Error("a");\n}\n` });
     const before = await fx.cli("doctor", "--json");
-    expect(byId(before.json).check.fix).toMatchObject({ action: "generate", command: "callsign generate --json", autoFixable: true });
+    expect(byId(before.json).check.fix).toMatchObject({ action: "generate", command: "npx --no -- callsign generate --json", autoFixable: true });
 
     const r = await fx.cli("doctor", "--fix", "--json");
     expect(r.code).toBe(0);
@@ -205,8 +253,47 @@ describe("doctor", () => {
     expect(r.out).toContain("Callsign doctor");
     expect(r.out).toContain("✓ Configuration valid");
     expect(r.out).toContain("✗ callsign check fails with");
-    expect(r.out).toContain("Run `callsign doctor --fix`");
+    expect(r.out).toContain("Run `npx --no -- callsign doctor --fix`");
     expect(r.out).toMatch(/\d+ checks passed · \d+ warnings · 1 failed/);
+  });
+
+  it("emits pnpm and .callsign/cli runner commands across doctor fix hints and command fields", async () => {
+    fx = fixture(
+      {
+        "package.json": JSON.stringify({ name: "app" }),
+        "pnpm-lock.yaml": "",
+        "src/a.ts": `export function a(x: any) {\n  throw new Error("a");\n}\nexport function b(x: any) {\n  throw x.make();\n}\n`,
+      },
+      null,
+    );
+    const pnpmJson = await fx.cli("doctor", "--json");
+    const pc = byId(pnpmJson.json);
+    expect(pc.config.fix.command).toBe("pnpm exec callsign init --namespace <NAMESPACE> --json");
+    expect(pc.check.fix.command).toBe("pnpm exec callsign generate --json");
+    expect(pc.check.fix.instructions).toContain("pnpm exec callsign generate");
+    expect(pc.ambiguous.details.join("\n")).toContain("pnpm exec callsign scan");
+    expect(pc.ambiguous.fix.instructions).toContain("pnpm exec callsign baseline");
+
+    const pnpmText = await fx.cli("doctor");
+    expect(pnpmText.out).toContain("Run `pnpm exec callsign doctor --fix`");
+
+    fx.cleanup();
+    fx = fixture(
+      {
+        ".callsign/cli/callsign.js": "// stub\n",
+        "src/a.py": `def f():\n    raise ValueError("a")\n`,
+      },
+      null,
+    );
+    const localNoCfg = byId((await fx.cli("doctor", "--json")).json);
+    expect(localNoCfg.config.fix.command).toBe("node .callsign/cli/callsign.js init --namespace <NAMESPACE> --json");
+
+    fx.write("callsign.config.json", JSON.stringify({ namespace: "APP", include: ["src/**/*.py"] }));
+    const localJson = await fx.cli("doctor", "--json");
+    const lc = byId(localJson.json);
+    expect(lc.check.fix.command).toBe("node .callsign/cli/callsign.js generate --json");
+    const localText = await fx.cli("doctor");
+    expect(localText.out).toContain("Run `node .callsign/cli/callsign.js doctor --fix`");
   });
 });
 

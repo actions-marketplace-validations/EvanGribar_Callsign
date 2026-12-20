@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict, Optional, TypeVar
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple, TypeVar
 
 __all__ = [
     "identify",
@@ -53,7 +54,7 @@ def _own_code(error: Any) -> Optional[str]:
     """The code in ``error``'s own attribute dict: never a class attribute, property or __getattr__."""
     try:
         code = vars(error).get(_ATTR)
-        return code if isinstance(code, str) else None
+        return code if isinstance(code, str) and code else None
     except Exception:
         return None
 
@@ -62,10 +63,11 @@ def identify(error: E, code: str) -> E:
     """Attach a Callsign code to ``error`` and return the same object.
 
     Never raises. A value that cannot carry a code (``None``, a string, an object without an
-    attribute dict) is returned unchanged. An error that already has a code keeps the first one.
+    attribute dict) or an empty ``code`` is returned unchanged. An error that already has a code
+    keeps the first one.
     """
     try:
-        if error is None or not isinstance(code, str) or _own_code(error) is not None:
+        if error is None or not isinstance(code, str) or not code or _own_code(error) is not None:
             return error
         vars(error)[_ATTR] = code
     except Exception:
@@ -84,27 +86,41 @@ def is_identified(error: Any) -> bool:
 
 
 def find_error_code(error: Any, max_depth: int = 10) -> Optional[str]:
-    """Like :func:`get_error_code`, but also follows ``__cause__`` and ``__context__``.
+    """Like :func:`get_error_code`, but also follows ``__cause__``, ``__context__``, and ``.exceptions``.
 
-    Useful where registered errors get wrapped (``raise ApiError(...) from e``). Stops after
-    ``max_depth`` links and on cycles.
+    Useful where registered errors get wrapped (``raise ApiError(...) from e``) or grouped in
+    Python 3.11+ exception groups (such as ``asyncio.TaskGroup``). Stops after ``max_depth`` links
+    and on cycles.
     """
-    current = error
+    queue: Deque[Tuple[Any, int]] = deque([(error, 0)])
     seen = set()
-    depth = 0
-    while current is not None and depth <= max_depth and id(current) not in seen:
+    while queue:
+        current, depth = queue.popleft()
+        if current is None or depth > max_depth or id(current) in seen:
+            continue
         seen.add(id(current))
         code = _own_code(current)
         if code is not None:
             return code
+        if depth >= max_depth:
+            continue
         try:
             nxt = getattr(current, "__cause__", None)
             if nxt is None and not getattr(current, "__suppress_context__", False):
                 nxt = getattr(current, "__context__", None)
+            if nxt is not None:
+                queue.append((nxt, depth + 1))
         except Exception:
-            return None
-        current = nxt
-        depth += 1
+            pass
+        if isinstance(current, BaseException):
+            try:
+                exceptions = getattr(current, "exceptions", None)
+                if isinstance(exceptions, tuple):
+                    for sub in exceptions:
+                        if isinstance(sub, BaseException):
+                            queue.append((sub, depth + 1))
+            except Exception:
+                pass
     return None
 
 

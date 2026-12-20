@@ -9,11 +9,12 @@
  */
 import type { Lexed, LiteralSyntax } from "../lexer.js";
 import { braceSymbols, cFamilyFunction, type BraceRules } from "../symbols.js";
-import { closeAngle, closeOf, identifiersIn, lastSegment, readName, skipSpaces, splitTop, standsAlone, trim, valueEnd } from "../text.js";
+import { closeAngle, closeOf, lastSegment, readName, skipSpaces, splitTop, standsAlone, trim, valueEnd } from "../text.js";
 import {
   callShape,
   eolOf,
   findIdentifyCalls,
+  insertAfter,
   literalAt,
   messageOf,
   OTHER,
@@ -29,12 +30,14 @@ import {
   type Raise,
 } from "./common.js";
 
-export const JVM_PACKAGE = "io.github.evangribar.callsign";
-export const DOTNET_NAMESPACE = "CallsignRuntime";
+const JVM_PACKAGE = "io.github.evangribar.callsign";
+const DOTNET_NAMESPACE = "CallsignRuntime";
 
 interface CFamily {
   /** `new X(...)` is how errors are made (true), or a constructor is a plain call (Kotlin). */
   usesNew: boolean;
+  /** `new X { ... }` is valid without `()` (C# object initializers). */
+  braceInitWithoutParens?: boolean;
   seps: string[];
   /** Statements end at a newline (Kotlin) as well as at `;`. */
   newlineEnds: boolean;
@@ -42,15 +45,15 @@ interface CFamily {
   pattern: (raw: string) => string | null;
   symbols: BraceRules;
   builtins: ReadonlySet<string>;
-  declarations: (lx: Lexed) => ClassDeclaration[];
+  declarations?: (lx: Lexed) => ClassDeclaration[];
   /** The identify callees this file can use, and how to wrap and import. */
-  runtime: (lx: Lexed) => { callees: string[]; instrument: Instrument };
+  runtime: (lx: Lexed, identifiers: () => ReadonlySet<string>) => { callees: string[]; instrument: Instrument };
 }
 
 function cFamily(lang: CFamily): NativeDetector {
-  const detect = ({ lx, isErrorClass }: DetectInput): FileDetection => {
+  const detect = ({ lx, isErrorClass, identifiers }: DetectInput): FileDetection => {
     const { mask } = lx;
-    const { callees, instrument } = lang.runtime(lx);
+    const { callees, instrument } = lang.runtime(lx, identifiers);
     const identifyCalls = findIdentifyCalls(lx, callees);
     const notKnown = (name: string) =>
       `\`${name}\` is not a known exception class (a built-in, a class in this project whose supertype is one, or one listed in errorClasses.kotlin)`;
@@ -61,23 +64,24 @@ function cFamily(lang: CFamily): NativeDetector {
         if (mask.startsWith("class", k) && !/\w/.test(mask[k + 5] ?? "")) return { type: "site", start: s, end: e, kind: "class", message: null, messagePattern: null };
         const n = readName(mask, k, lang.seps);
         if (n) {
-          k = skipSpaces(mask, n.end);
-          if (mask[k] === "<") {
+          k = Math.min(skipSpaces(mask, n.end, true), e);
+          if (k < e && mask[k] === "<") {
             const after = closeAngle(mask, k);
-            if (after > 0) k = skipSpaces(mask, after);
+            if (after > 0 && after <= e) k = Math.min(skipSpaces(mask, after, true), e);
           }
           let args: [number, number][] = [];
-          if (mask[k] === "(") {
+          if (k < e && mask[k] === "(") {
             const close = closeOf(mask, k);
-            if (close < 0) return skip("other", OTHER);
+            if (close < 0 || close > e) return skip("other", OTHER);
             args = splitTop(mask, k + 1, close - 1);
-            k = skipSpaces(mask, close, true);
-          } else if (!lang.seps.includes("\\")) {
-            return skip("other", OTHER); // `new X` without arguments is PHP only.
+            k = Math.min(skipSpaces(mask, close, true), e);
+          } else if (!(lang.braceInitWithoutParens && k < e && mask[k] === "{") && !lang.seps.includes("\\")) {
+            return skip("other", OTHER); // `new X` without arguments is PHP only (or C# object initializer).
           }
-          if (mask[k] === "{") {
+          if (k < e && mask[k] === "{") {
             const close = closeOf(mask, k);
-            if (close > 0) k = close;
+            if (close < 0 || close > e) return skip("other", OTHER);
+            k = close;
           }
           if (trim(mask, k, e)[0] === e) {
             return { type: "site", start: s, end: e, kind: lastSegment(n.name), ...messageOf(lx, args[0], lang.syntax, lang.pattern) };
@@ -107,34 +111,78 @@ function cFamily(lang: CFamily): NativeDetector {
       const at = m.index!;
       if (!standsAlone(mask, at, 5)) continue;
       const s = skipSpaces(mask, at + 5, !lang.newlineEnds);
-      const [vs, ve] = trim(mask, s, valueEnd(mask, s, { newline: lang.newlineEnds, comma: true }));
+      const [vs, ve] = trim(mask, s, valueEnd(mask, s, { newline: lang.newlineEnds, comma: true, colon: !lang.newlineEnds }));
       if (ve <= vs) raises.push({ start: at, values: [], bare: true });
       else raises.push({ start: at, values: [[vs, ve]] });
     }
 
     return { raises, identifyCalls, classify, instrument, symbol: braceSymbols(mask, lang.symbols) };
   };
-  return { builtins: lang.builtins, declarations: lang.declarations, detect };
+  return { builtins: lang.builtins, ...(lang.declarations ? { declarations: lang.declarations } : {}), detect };
 }
 
 // ---------------------------------------------------------------- imports
 
-/** After the last line matching `re` (at column 0), else after the line matching `fallback`, else at the top. */
-function insertAfter(lx: Lexed, re: RegExp, fallback: RegExp | null, line: string): { at: number; text: string } {
+function jvmRuntime(semicolon: boolean) {
+  return (lx: Lexed, identifiers: () => ReadonlySet<string>): { callees: string[]; instrument: Instrument } => {
+    const fq = `${JVM_PACKAGE}.Callsign.identify`;
+    const end = semicolon ? ";" : "";
+    const imported = new RegExp(`^import\\s+${JVM_PACKAGE.replaceAll(".", "\\.")}\\.(?:Callsign|\\*)\\s*;?\\s*$`, "m").test(lx.mask);
+    const staticImport = new RegExp(`^import\\s+(?:static\\s+)?${JVM_PACKAGE.replaceAll(".", "\\.")}\\.Callsign\\.identify\\s*;?\\s*$`, "m").test(lx.mask);
+    const callees = [fq, ...(imported ? ["Callsign.identify"] : []), ...(staticImport ? ["identify"] : [])];
+    const free = imported ? false : !identifiers().has("Callsign");
+    const callee = imported ? "Callsign.identify" : free ? "Callsign.identify" : fq;
+    const importEdit = imported || !free ? null : insertAfter(
+      lx,
+      /^import\s[^\n]*/gm,
+      /^package\s[^\n]*/m,
+      `import ${JVM_PACKAGE}.Callsign${end}`,
+      !semicolon ? { skipKotlinFileAnnotations: true } : undefined,
+    );
+    return { callees, instrument: { wrap: (expr, code) => `${callee}(${expr}, "${code}")`, importEdit } };
+  };
+}
+
+const CSHARP_PP_IF = /^[ \t]*#[ \t]*if\b/;
+const CSHARP_PP_ENDIF = /^[ \t]*#[ \t]*endif\b/;
+const CSHARP_CALLSIGN_USING = new RegExp(`^[ \\t]*(?:global\\s+)?using\\s+${DOTNET_NAMESPACE}\\s*;`);
+const CSHARP_TOP_USING = /^(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>, ]+)?\s*;/;
+
+/** Scan top-level C# `using` directives outside `#if` / `#endif` conditional blocks. */
+function scanDotnetUsings(mask: string): { hasCallsignUsing: boolean; foundTopUsing: boolean; lastUsingNl: number } {
+  let depth = 0;
+  let hasCallsignUsing = false;
+  let foundTopUsing = false;
+  let lastUsingNl = -1;
+  let pos = 0;
+  while (pos < mask.length) {
+    const nl = mask.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? mask.length : nl;
+    const line = mask.slice(pos, lineEnd);
+    if (CSHARP_PP_IF.test(line)) {
+      depth++;
+    } else if (CSHARP_PP_ENDIF.test(line)) {
+      if (depth > 0) depth--;
+    } else if (depth === 0) {
+      if (CSHARP_CALLSIGN_USING.test(line)) hasCallsignUsing = true;
+      if (CSHARP_TOP_USING.test(line)) {
+        foundTopUsing = true;
+        lastUsingNl = nl;
+      }
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return { hasCallsignUsing, foundTopUsing, lastUsingNl };
+}
+
+function dotnetImportEdit(lx: Lexed, foundTopUsing: boolean, lastUsingNl: number, line: string): { at: number; text: string } {
   const { mask, source } = lx;
   const eol = eolOf(source);
-  let at = -1;
-  for (const m of mask.matchAll(re)) at = m.index! + m[0].length;
-  if (at >= 0) {
-    const nl = source.indexOf("\n", at);
-    return nl < 0 ? { at: source.length, text: `${eol}${line}${eol}` } : { at: nl + 1, text: `${line}${eol}` };
+  if (foundTopUsing) {
+    return lastUsingNl < 0 ? { at: source.length, text: `${eol}${line}${eol}` } : { at: lastUsingNl + 1, text: `${line}${eol}` };
   }
-  const f = fallback ? fallback.exec(mask) : null;
-  if (f) {
-    const nl = source.indexOf("\n", f.index + f[0].length);
-    return nl < 0 ? { at: source.length, text: `${eol}${eol}${line}${eol}` } : { at: nl + 1, text: `${eol}${line}${eol}` };
-  }
-  // At the top, after leading comments and blank lines.
+  // Fall back to the top of the file, after leading comments and blank lines.
   let k = 0;
   while (k < source.length) {
     const nl = source.indexOf("\n", k);
@@ -144,27 +192,13 @@ function insertAfter(lx: Lexed, re: RegExp, fallback: RegExp | null, line: strin
   return { at: k, text: `${line}${eol}${eol}` };
 }
 
-function jvmRuntime(semicolon: boolean) {
-  return (lx: Lexed): { callees: string[]; instrument: Instrument } => {
-    const fq = `${JVM_PACKAGE}.Callsign.identify`;
-    const end = semicolon ? ";" : "";
-    const imported = new RegExp(`^import\\s+${JVM_PACKAGE.replaceAll(".", "\\.")}\\.(?:Callsign|\\*)\\s*;?\\s*$`, "m").test(lx.mask);
-    const staticImport = new RegExp(`^import\\s+(?:static\\s+)?${JVM_PACKAGE.replaceAll(".", "\\.")}\\.Callsign\\.identify\\s*;?\\s*$`, "m").test(lx.mask);
-    const callees = [fq, ...(imported ? ["Callsign.identify"] : []), ...(staticImport ? ["identify"] : [])];
-    const free = !identifiersIn(lx.mask).has("Callsign");
-    const callee = imported ? "Callsign.identify" : free ? "Callsign.identify" : fq;
-    const importEdit = imported || !free ? null : insertAfter(lx, /^import\s[^\n]*/gm, /^package\s[^\n]*/m, `import ${JVM_PACKAGE}.Callsign${end}`);
-    return { callees, instrument: { wrap: (expr, code) => `${callee}(${expr}, "${code}")`, importEdit } };
-  };
-}
-
-function dotnetRuntime(lx: Lexed): { callees: string[]; instrument: Instrument } {
+function dotnetRuntime(lx: Lexed, identifiers: () => ReadonlySet<string>): { callees: string[]; instrument: Instrument } {
   const fq = `global::${DOTNET_NAMESPACE}.Callsign.Identify`;
-  const using = new RegExp(`^\\s*(?:global\\s+)?using\\s+${DOTNET_NAMESPACE}\\s*;`, "m").test(lx.mask);
+  const { hasCallsignUsing: using, foundTopUsing, lastUsingNl } = scanDotnetUsings(lx.mask);
   const callees = [fq, `${DOTNET_NAMESPACE}.Callsign.Identify`, ...(using ? ["Callsign.Identify"] : [])];
-  const free = !identifiersIn(lx.mask).has("Callsign");
+  const free = using ? false : !identifiers().has("Callsign");
   const callee = using || free ? "Callsign.Identify" : fq;
-  const importEdit = using || !free ? null : insertAfter(lx, /^(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>, ]+)?\s*;[^\n]*/gm, null, `using ${DOTNET_NAMESPACE};`);
+  const importEdit = using || !free ? null : dotnetImportEdit(lx, foundTopUsing, lastUsingNl, `using ${DOTNET_NAMESPACE};`);
   return { callees, instrument: { wrap: (expr, code) => `${callee}(${expr}, "${code}")`, importEdit } };
 }
 
@@ -249,7 +283,6 @@ function kotlinDeclarations(lx: Lexed): ClassDeclaration[] {
 
 // ---------------------------------------------------------------- languages
 
-const NONE = () => [] as ClassDeclaration[];
 const EMPTY = new Set<string>();
 
 export const java = cFamily({
@@ -260,7 +293,6 @@ export const java = cFamily({
   pattern: () => null,
   symbols: { cls: /(?<![:.])\b(?:class|interface|enum|record)\s+(?<name>\w+)/, fn: cFamilyFunction },
   builtins: EMPTY,
-  declarations: NONE,
   runtime: jvmRuntime(true),
 });
 
@@ -284,13 +316,13 @@ export const kotlin = cFamily({
 
 export const csharp = cFamily({
   usesNew: true,
+  braceInitWithoutParens: true,
   seps: ["."],
   newlineEnds: false,
   syntax: { interpolatingPrefix: /\$/ },
   pattern: (raw) => replaceInterpolations(raw, "{", true).replaceAll("{{", "{").replaceAll("}}", "}"),
   symbols: { cls: /(?<![:.])\b(?:class|interface|enum|record|struct)\s+(?:class\s+|struct\s+)?(?<name>\w+)/, fn: cFamilyFunction },
   builtins: EMPTY,
-  declarations: NONE,
   runtime: dotnetRuntime,
 });
 
@@ -309,6 +341,5 @@ export const php = cFamily({
     },
   },
   builtins: EMPTY,
-  declarations: NONE,
   runtime: phpRuntime,
 });

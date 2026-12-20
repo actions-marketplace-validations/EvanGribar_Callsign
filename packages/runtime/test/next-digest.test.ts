@@ -1,6 +1,6 @@
 import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
-import { getErrorCode, identify as identifyCore } from "../src/index.js";
+import { getErrorCode, getIncidentId, identify as identifyCore } from "../src/index.js";
 import { exposeErrorCode, identify, isNextControlError, withExposedErrorCode } from "../src/next.js";
 import { parseErrorDigest, readErrorReport } from "../src/next-client.js";
 
@@ -16,6 +16,7 @@ describe("identify from @callsign/runtime/next: the digest", () => {
     expect(e.message).toBe("boom");
     expect(e.cause).toBe(cause);
     expect((e as { digest?: string }).digest).toMatch(DIGEST);
+    expect(getIncidentId(e)).toBe(parseErrorDigest((e as { digest?: string }).digest)!.incidentId);
   });
 
   it("is the same on every read, and different for every error", () => {
@@ -97,24 +98,46 @@ describe("identify from @callsign/runtime/next: the digest", () => {
     expect((outer as { digest?: string }).digest).toBeUndefined();
     await expect(withExposedErrorCode(async () => { throw outer; })).rejects.toBe(outer);
     expect((outer as { digest?: string }).digest).toMatch(DIGEST);
+    expect(getIncidentId(outer)).toBe(getIncidentId(inner));
+    expect(parseErrorDigest((outer as { digest?: string }).digest)!.incidentId).toBe(getIncidentId(inner));
     // The wrapper leaves an error that has a digest alone.
     expect(exposeErrorCode(inner)).toBe(inner);
   });
 });
 
 describe("readErrorReport", () => {
-  it("reads code and reference from a server digest", () => {
+  it("reads code, incidentId, and deprecated reference alias from a server digest", () => {
     const e = Object.assign(new Error("Minified React error #441"), { digest: `${CODE}:01M9HQN008CAYR3G26A1` });
-    expect(readErrorReport(e)).toEqual({ code: CODE, reference: "01M9HQN008CAYR3G26A1", digest: null });
+    expect(readErrorReport(e)).toEqual({
+      code: CODE,
+      incidentId: "01M9HQN008CAYR3G26A1",
+      reference: "01M9HQN008CAYR3G26A1",
+      digest: null,
+    });
   });
 
   it("reads the code from the error itself when it was thrown in the browser", () => {
-    expect(readErrorReport(identifyCore(new Error("x"), CODE))).toEqual({ code: CODE, reference: null, digest: null });
+    expect(readErrorReport(identifyCore(new Error("x"), CODE))).toEqual({
+      code: CODE,
+      incidentId: null,
+      reference: null,
+      digest: null,
+    });
   });
 
   it("never invents a code: a Next.js hash stays a digest and the code is null", () => {
-    expect(readErrorReport(Object.assign(new Error("x"), { digest: "4064711912" }))).toEqual({ code: null, reference: null, digest: "4064711912" });
-    expect(readErrorReport(new Error("x"))).toEqual({ code: null, reference: null, digest: null });
+    expect(readErrorReport(Object.assign(new Error("x"), { digest: "4064711912" }))).toEqual({
+      code: null,
+      incidentId: null,
+      reference: null,
+      digest: "4064711912",
+    });
+    expect(readErrorReport(new Error("x"))).toEqual({
+      code: null,
+      incidentId: null,
+      reference: null,
+      digest: null,
+    });
   });
 
   it("does not report a code without the Callsign format, and rejects non-Crockford incident ids", () => {
@@ -131,14 +154,19 @@ describe("readErrorReport", () => {
     for (const digest of [`${CODE}:short`, `lower-8f29c2a1:01M9HQN008CAYR3G26A1`, `${CODE}:01M9HQN008CAYR3G26A1:extra`, ""]) {
       expect(readErrorReport(Object.assign(new Error("x"), { digest })).code).toBeNull();
     }
-    expect(readErrorReport(Object.assign(new Error("x"), { digest: 123 }))).toEqual({ code: null, reference: null, digest: null });
+    expect(readErrorReport(Object.assign(new Error("x"), { digest: 123 }))).toEqual({
+      code: null,
+      incidentId: null,
+      reference: null,
+      digest: null,
+    });
   });
 
   it("never throws, whatever it is given", () => {
     const hostile = new Proxy({}, { get() { throw new Error("trap"); }, getOwnPropertyDescriptor() { throw new Error("trap"); } });
     for (const v of [null, undefined, "x", 1, hostile, {}, []]) expect(() => readErrorReport(v)).not.toThrow();
     const throwing = Object.defineProperty(new Error("x"), "digest", { get() { throw new Error("getter"); } });
-    expect(readErrorReport(throwing)).toEqual({ code: null, reference: null, digest: null });
+    expect(readErrorReport(throwing)).toEqual({ code: null, incidentId: null, reference: null, digest: null });
   });
 
   it("follows the cause chain for the code, like findErrorCode", () => {
@@ -175,19 +203,29 @@ describe("only a canonical code goes into a digest", () => {
   });
 });
 
-describe("readErrorReport: the code and the reference must belong together", () => {
-  it("an error whose own code differs from the digest's code gets no reference and no digest", () => {
+describe("readErrorReport: the code and the incidentId must belong together", () => {
+  it("an error whose own code differs from the digest's code gets no incidentId, reference, or digest", () => {
     const e = Object.assign(identifyCore(new Error("x"), "APP-11111111"), { digest: `${CODE}:01M9HQN008CAYR3G26A1` });
-    expect(readErrorReport(e)).toEqual({ code: "APP-11111111", reference: null, digest: null });
+    expect(readErrorReport(e)).toEqual({ code: "APP-11111111", incidentId: null, reference: null, digest: null });
   });
 
-  it("the same code in both pairs the reference with it", () => {
+  it("the same code in both pairs the incidentId and reference alias with it", () => {
     const e = Object.assign(identifyCore(new Error("x"), CODE), { digest: `${CODE}:01M9HQN008CAYR3G26A1` });
-    expect(readErrorReport(e)).toEqual({ code: CODE, reference: "01M9HQN008CAYR3G26A1", digest: null });
+    expect(readErrorReport(e)).toEqual({
+      code: CODE,
+      incidentId: "01M9HQN008CAYR3G26A1",
+      reference: "01M9HQN008CAYR3G26A1",
+      digest: null,
+    });
   });
 
   it("returns an arbitrary digest as is, and says nothing about it being safe to show", () => {
     const hostile = "<img src=x onerror=alert(1)>";
-    expect(readErrorReport(Object.assign(new Error("x"), { digest: hostile }))).toEqual({ code: null, reference: null, digest: hostile });
+    expect(readErrorReport(Object.assign(new Error("x"), { digest: hostile }))).toEqual({
+      code: null,
+      incidentId: null,
+      reference: null,
+      digest: hostile,
+    });
   });
 });

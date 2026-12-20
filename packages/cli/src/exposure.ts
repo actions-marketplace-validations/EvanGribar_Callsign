@@ -19,13 +19,12 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parse } from "@babel/parser";
 import { forEachChild, unwrapTs, type Node } from "./ast.js";
 import type { LoadedConfig } from "./config.js";
 import { ancestorsAt, collectMarks, type FailureIntent, type FailureMark } from "./failure-marks.js";
 import { loadRegistry, registryPath, type Registry } from "./registry.js";
 import { languageOf } from "./languages/catalog.js";
-import { type ScanResult, discoverFiles, enclosingSymbol, pluginsFor, RECOVERABLE } from "./scan.js";
+import { type ScanResult, discoverFiles, enclosingSymbol, parseAst } from "./scan.js";
 
 export type ExposureStatus =
   /** The mark's own code is written in its function (directly or through a constant in the same file). */
@@ -105,6 +104,8 @@ export interface ExposureReport {
 }
 
 const FUNCTIONS = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "ObjectMethod", "ClassMethod", "ClassPrivateMethod"]);
+const TYPE_ONLY_NODES = new Set(["TSTypeAliasDeclaration", "TSInterfaceDeclaration", "TSDeclareFunction", "TSDeclareMethod"]);
+const TYPE_ONLY_KEYS = new Set(["typeAnnotation", "returnType", "typeParameters", "superTypeParameters", "superTypeArguments", "typeArguments", "implements"]);
 const CODE_IN_TEXT = /(?<![A-Za-z0-9-])([A-Z][A-Z0-9]{1,9}-[0-9A-F]{8})(?![A-Za-z0-9-])/g;
 const GENERATED_TAG = /@generated\b/;
 
@@ -186,16 +187,20 @@ function codesIn(fn: Node, consts: Map<string, string>, enclosing: Node[]): Foun
     for (const m of text.matchAll(CODE_IN_TEXT)) found.push({ code: m[1]!, line, via, nested });
   };
   const visit = (n: Node, nested: boolean, parent: Node | null, key: string | null): void => {
+    if (TYPE_ONLY_NODES.has(n.type)) return;
     const t = textOf(n);
     if (t !== null) scan(t, n.loc.start.line, "literal", nested);
     else if (n.type === "Identifier" && consts.has(n.name) && !locals.has(n.name)) {
       // A reference, not a declaration, property name or member name.
-      const isKey = parent && (((parent.type === "ObjectProperty" || parent.type === "ClassProperty" || parent.type === "ObjectMethod") && key === "key" && !parent.computed) || (parent.type === "MemberExpression" && key === "property" && !parent.computed));
+      const isKey =
+        parent &&
+        (((parent.type === "ObjectProperty" || parent.type === "ClassProperty" || parent.type === "ObjectMethod" || parent.type === "ClassMethod") && key === "key" && !parent.computed) ||
+          ((parent.type === "MemberExpression" || parent.type === "OptionalMemberExpression") && key === "property" && !parent.computed));
       if (!isKey) scan(consts.get(n.name)!, n.loc.start.line, "constant", nested);
     }
     const entering = n !== fn && FUNCTIONS.has(n.type);
     for (const k of Object.keys(n)) {
-      if (k === "loc" || k === "extra" || k.endsWith("Comments") || k === "tokens") continue;
+      if (k === "loc" || k === "extra" || k.endsWith("Comments") || k === "tokens" || TYPE_ONLY_KEYS.has(k)) continue;
       const v = n[k];
       for (const c of Array.isArray(v) ? v : [v]) if (c && typeof c === "object" && typeof c.type === "string") visit(c as Node, nested || entering, n, k);
     }
@@ -214,10 +219,8 @@ function kindOf(code: string, own: string, registry: Registry | null, namespace:
 
 /** Findings for the marks of one parsed file. */
 export function analyzeSource(file: string, source: string, registry: Registry | null, namespace: string): { findings: ExposureFinding[]; diagnostics: ExposureDiagnostic[] } {
-  const ast = parse(source, { sourceType: "unambiguous", plugins: pluginsFor(file), errorRecovery: true }) as unknown as { program: Node; errors?: { reasonCode?: string }[]; comments?: Node[] };
-  const fatal = (ast.errors ?? []).find((e) => !RECOVERABLE.has(e.reasonCode ?? ""));
-  if (fatal) throw fatal;
-  const marks: FailureMark[] = collectMarks((ast.comments ?? []) as never, source);
+  const ast = parseAst(file, source);
+  const marks: FailureMark[] = collectMarks(ast.comments, source);
   if (marks.length === 0) return { findings: [], diagnostics: [] };
   const consts = moduleConstants(ast.program);
 
@@ -295,16 +298,14 @@ const READERS = new Set(["readErrorReport", "parseErrorDigest", "findErrorCode",
  * parsed, or reaches the runtime in a way this cannot follow, the answer is `unclear`. It cannot tell
  * whether the code is shown: reading is not showing.
  */
-export function analyzeBoundary(file: string, source: string): BoundaryFinding | null {
+function analyzeBoundary(file: string, source: string): BoundaryFinding | null {
   const kind = BOUNDARY_FILE.exec(file)?.[1] as BoundaryFinding["kind"] | undefined;
   if (!kind) return null;
   const base = { file, kind, visibility: "unverified" as const };
   const unclear = (why: string): BoundaryFinding => ({ ...base, status: "unclear", severity: "info", reason: `Callsign cannot tell whether this error page reads a code: ${why}` });
   let program: Node;
   try {
-    const ast = parse(source, { sourceType: "unambiguous", plugins: pluginsFor(file), errorRecovery: true }) as unknown as { program: Node; errors?: { reasonCode?: string }[] };
-    if ((ast.errors ?? []).some((e) => !RECOVERABLE.has(e.reasonCode ?? ""))) return unclear("the file could not be parsed");
-    program = ast.program;
+    program = parseAst(file, source).program;
   } catch {
     return unclear("the file could not be parsed");
   }
@@ -355,7 +356,7 @@ export async function exposureReport(loaded: LoadedConfig, options: { registry?:
   const inputs = snapshot ?? (await discoverFiles(loaded)).map(file => ({ file, source: undefined }));
   for (const { file, source: cached } of inputs) {
     // Exposure reads JavaScript's functions and error pages; marks in other languages are only registered.
-    if (file.endsWith(".d.ts") || languageOf(file) !== null) continue;
+    if (/\.d\.(?:m|c)?ts$/.test(file) || languageOf(file) !== null) continue;
     let source: string;
     try {
       source = cached ?? readFileSync(join(loaded.root, file), "utf8");
