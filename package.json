@@ -41,7 +41,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
-    "rolldown": "^1.5.0",
+    "rolldown": "^1.5.1",
     "typescript": "~7.0.2",
     "vitest": "^5.1.2"
   }
