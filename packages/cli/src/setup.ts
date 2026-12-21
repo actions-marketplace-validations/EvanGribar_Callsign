@@ -4,7 +4,8 @@ import { renderAgentsSnippet } from "./agents-snippet.js";
 import { resolveInside } from "./boundary.js";
 import { checkProject, type CheckResult } from "./check.js";
 import { CONFIG_FILE, ConfigError, loadConfig, writeExtendedConfig, writeWorkspaceRootConfig, type LoadedConfig } from "./config.js";
-import { AGENTS_HEADING, checkAgents, checkCi, doctor, foreignRuntimeDetails } from "./doctor.js";
+import { doctor, foreignRuntimeDetails } from "./doctor.js";
+import { AGENTS_HEADING, checkAgents, checkCi } from "./repo-checks.js";
 import { generate, generateFromScan, type GenerateResult } from "./generate.js";
 import { languageById } from "./languages/catalog.js";
 import { configFor, detectLanguages } from "./languages/detect.js";
@@ -17,7 +18,7 @@ import {
   upToRepoRoot,
   type PackageManager,
 } from "./runner.js";
-import { discoverFiles } from "./scan.js";
+import { discoverFiles } from "./discover.js";
 import { toPosix } from "./util.js";
 import { checkWorkspace, fromRoot, loadProjects, type WorkspaceCheckResult } from "./workspace-run.js";
 import { clearWorkspaceCache, findWorkspace, isRootProjectConfig, listProjects, withWorkspaceCache, type Workspace } from "./workspaces.js";
@@ -114,6 +115,7 @@ export async function setup(root: string, version: string, options: SetupOptions
   return withWorkspaceCache(async () => {
   root = resolve(root);
   const pkg = readPackageJson(root);
+  const cli = detectCliRunner(root);
   const ws = findWorkspace(root);
   const isSingleRootExisting = existsSync(join(root, CONFIG_FILE)) && isRootProjectConfig(root) && ws !== null && ws.packages.every((p) => !p.hasConfig);
   if (ws && ws.root === root && ws.packages.length > 0 && !options.singleProject && !isSingleRootExisting) {
@@ -121,7 +123,6 @@ export async function setup(root: string, version: string, options: SetupOptions
   }
 
   const steps: SetupStep[] = [];
-  const cli = detectCliRunner(root);
   const namespace = options.namespace ?? suggestNamespace(suggestProjectName(root)) ?? "APP";
 
   // 1. Config

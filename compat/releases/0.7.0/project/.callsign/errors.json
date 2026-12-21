@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "namespace": "APP",
+  "errors": {
+    "APP-8F818EB2": {
+      "status": "retired",
+      "file": "src/orders.ts",
+      "symbol": "place",
+      "kind": "TypeError",
+      "message": "Bad order"
+    },
+    "APP-CC456906": {
+      "status": "active",
+      "file": "src/payments.ts",
+      "symbol": "charge",
+      "kind": "Error",
+      "message": "Payment provider unavailable"
+    },
+    "APP-E868A3D1": {
+      "status": "active",
+      "file": "src/payments.ts",
+      "symbol": "charge",
+      "kind": "RangeError",
+      "message": "Amount must be positive"
+    },
+    "APP-EB12CB55": {
+      "status": "active",
+      "file": "src/users.ts",
+      "symbol": "findUser",
+      "kind": "UserNotFound",
+      "message": null
+    }
+  }
+}

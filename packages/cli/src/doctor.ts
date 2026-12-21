@@ -4,16 +4,34 @@ import { dirname, join, relative, resolve } from "node:path";
 import { updateBaseline } from "./baseline.js";
 import { checkProject, type CheckProjectResult, type CheckResult } from "./check.js";
 import { CONFIG_FILE, ConfigError, RUNTIME_MODULE, loadConfig, type LoadedConfig } from "./config.js";
-import { CiCoverage, isDirectory, readTextFile, type CiProject } from "./ci-coverage.js";
+import { docsUrl, REPO_URL } from "./constants.js";
+import { isDirectory, readTextFile } from "./ci-coverage.js";
 import { generateFromScan } from "./generate.js";
+import { DOCTOR_AUTO_FIX_ORDER, formatAutoFixCommand, type DoctorAutoFixAction } from "./hints.js";
 import { languageById } from "./languages/catalog.js";
-import { detectCliRunner, formatCliCmd, readPackageJson, suggestNamespace, suggestProjectName, upToRepoRoot, type PackageJson } from "./runner.js";
+import {
+  checkAgents,
+  checkCi,
+  type DoctorCheck,
+  type DoctorCheckId,
+  type DoctorFix,
+  type DoctorStatus,
+} from "./repo-checks.js";
+import { detectCliRunner, formatCliCommand, formatCliJsonCommand, readPackageJson, suggestNamespace, suggestProjectName, upToRepoRoot, type PackageJson } from "./runner.js";
 import { codeOnly, importsModule, usesName } from "./wiring.js";
-import type { ScanResult } from "./scan.js";
+import type { ScanResult } from "./scan-types.js";
 import { toPosix } from "./util.js";
 import { findWorkspace, listProjects, withWorkspaceCache, type Workspace } from "./workspaces.js";
 
-export { readPackageJson, type PackageJson };
+export {
+  checkCi,
+  readPackageJson,
+  type DoctorCheck,
+  type DoctorCheckId,
+  type DoctorFix,
+  type DoctorStatus,
+  type PackageJson,
+};
 
 /**
  * `callsign doctor`: a health report on a project's whole Callsign setup, so an
@@ -27,49 +45,6 @@ export { readPackageJson, type PackageJson };
  * or agent, with instructions.
  */
 
-export type DoctorStatus = "pass" | "warn" | "fail" | "skip";
-
-export type DoctorCheckId = "config" | "workspace" | "cli" | "runtime" | "check" | "ambiguous" | "ci" | "agents" | "monitoring" | "framework" | "exposure";
-
-export interface DoctorFix {
-  action:
-    | "create-config"
-    | "choose-namespace"
-    | "fix-config"
-    | "install-cli"
-    | "install-runtime"
-    | "match-versions"
-    | "generate"
-    | "prune-baseline"
-    | "fix-check-issues"
-    | "choose-enforcement"
-    | "add-ci-check"
-    | "add-agent-instructions"
-    | "add-monitoring-helper"
-    | "add-framework-adapter";
-  /** The Callsign command that applies the fix, or null when a file has to be edited first. */
-  command: string | null;
-  /** True when running `command` alone fixes it; `doctor --fix` applies only these. */
-  autoFixable: boolean;
-  instructions: string;
-  /**
-   * A page that explains the fix in more depth: an https URL pinned to the release that is
-   * running, so it exists for people and agents who have only the installed package, not a clone.
-   * `instructions` is complete without it.
-   */
-  docs?: string | null;
-}
-
-export interface DoctorCheck {
-  id: DoctorCheckId;
-  status: DoctorStatus;
-  /** One line, e.g. "Registry in sync with the source". */
-  message: string;
-  /** Extra lines: file names, counts, versions. */
-  details: string[];
-  fix: DoctorFix | null;
-}
-
 export interface DoctorResult {
   /** False when any check failed. Warnings do not make it false. */
   ok: boolean;
@@ -81,15 +56,12 @@ export interface DoctorResult {
   fixed: { id: DoctorCheckId; action: DoctorFix["action"]; command: string; summary: string }[];
 }
 
-import { docsUrl, REPO_URL } from "./constants.js";
-
 const CLI_PACKAGE = "@callsign/cli";
 
 /** The release that carries the packages `version` is running from. */
 function releaseUrl(version: string): string {
   return `${REPO_URL}/releases/tag/v${version}`;
 }
-export const AGENTS_HEADING = /^## Error codes \(Callsign\)\s*$/m;
 
 /** Monitoring SDKs and the `@callsign/runtime/observability` helper that goes with each. */
 const MONITORING = [
@@ -116,7 +88,7 @@ export async function doctor(
     const fixed: DoctorResult["fixed"] = [];
     if (options.fix) {
       const first = await diagnose(root, version, options.checked);
-      fixed.push(...(await applyFixes(first.loaded, first.checkResult, first.scan)));
+      fixed.push(...(await applyFixes(first.loaded, first.checkResult, first.runner, first.scan)));
       if (fixed.length === 0) return result(first.checks, version, fixed);
     }
     const { checks } = await diagnose(root, version, options.fix ? undefined : options.checked);
@@ -130,30 +102,37 @@ function result(checks: DoctorCheck[], version: string, fixed: DoctorResult["fix
   return { ok: summary.failed === 0, version, checks, summary, fixed };
 }
 
-async function applyFixes(loaded: LoadedConfig | null, checkResult: CheckResult | null, scan?: ScanResult): Promise<DoctorResult["fixed"]> {
+async function applyFixes(
+  loaded: LoadedConfig | null,
+  checkResult: CheckResult | null,
+  runner: string,
+  scan?: ScanResult,
+): Promise<DoctorResult["fixed"]> {
   const fixed: DoctorResult["fixed"] = [];
   if (!loaded || !checkResult || !checkResult.autoFixable) return fixed;
   const actions = new Set(checkResult.issues.filter((i) => i.fix.autoFixable).map((i) => i.fix.action));
-  if (actions.has("generate")) {
-    const r = await generateFromScan(loaded, {}, scan);
-    // generate changes nothing when some files cannot be parsed.
-    if (r.problems.length === 0) {
+  for (const action of DOCTOR_AUTO_FIX_ORDER) {
+    if (!actions.has(action)) continue;
+    if (action === "generate") {
+      const r = await generateFromScan(loaded, {}, scan);
+      // generate changes nothing when some files cannot be parsed.
+      if (r.problems.length === 0) {
+        fixed.push({
+          id: "check",
+          action: "generate",
+          command: formatCliJsonCommand(runner, "generate"),
+          summary: `${r.assigned.length} identifiers generated, registry ${r.registry.changed ? "updated" : "unchanged"}`,
+        });
+      }
+    } else if (action === "prune-baseline") {
+      const r = await updateBaseline(loaded, { prune: true });
       fixed.push({
         id: "check",
-        action: "generate",
-        command: formatCliCmd(loaded.root, "generate --json"),
-        summary: `${r.assigned.length} identifiers generated, registry ${r.registry.changed ? "updated" : "unchanged"}`,
+        action: "prune-baseline",
+        command: formatCliJsonCommand(runner, "baseline --prune"),
+        summary: `${r.removed.length} stale baseline entries removed`,
       });
     }
-  }
-  if (actions.has("prune-baseline")) {
-    const r = await updateBaseline(loaded, { prune: true });
-    fixed.push({
-      id: "check",
-      action: "prune-baseline",
-      command: formatCliCmd(loaded.root, "baseline --prune --json"),
-      summary: `${r.removed.length} stale baseline entries removed`,
-    });
   }
   return fixed;
 }
@@ -162,11 +141,12 @@ async function diagnose(
   root: string,
   version: string,
   prechecked?: CheckProjectResult,
-): Promise<{ loaded: LoadedConfig | null; checks: DoctorCheck[]; scan?: ScanResult; checkResult: CheckResult | null }> {
+): Promise<{ loaded: LoadedConfig | null; checks: DoctorCheck[]; scan?: ScanResult; checkResult: CheckResult | null; runner: string }> {
+  const { runner } = detectCliRunner(root);
   const pkg = readPackageJson(root);
   const checks: DoctorCheck[] = [];
   let loaded: LoadedConfig | null = null;
-  const configCheck = checkConfig(root, version);
+  const configCheck = checkConfig(root, version, runner);
   checks.push(configCheck.check);
   loaded = configCheck.loaded;
   const ws = findWorkspace(root);
@@ -193,14 +173,18 @@ async function diagnose(
   checks.push(checkCli(root, pkg, version, rootPkg, hasJs));
   checks.push(checkRuntime(root, pkg, version, jsIdentified, foreignNative, hasJs));
   if (loaded && checked) {
-    checks.push(checkSource(root, checked.result));
-    checks.push(checkAmbiguous(root, checked.result));
+    checks.push(checkSource(checked.result, runner));
+    checks.push(checkAmbiguous(checked.result, runner));
   } else {
     checks.push(skipped("check", "Skipped: the configuration is invalid"));
     checks.push(skipped("ambiguous", "Skipped: the configuration is invalid"));
   }
-  checks.push(loaded ? checkExposure(root, checked?.exposure ?? await exposureReport(loaded, checked ? { registry: checked.registry, scan: checked.scan } : {})) : skipped("exposure", "Skipped: the configuration is invalid"));
-  checks.push(checkCi(root, pkg));
+  checks.push(
+    loaded
+      ? checkExposure(checked?.exposure ?? (await exposureReport(loaded, checked ? { registry: checked.registry, scan: checked.scan } : {})), runner)
+      : skipped("exposure", "Skipped: the configuration is invalid"),
+  );
+  checks.push(checkCi(root, pkg, runner));
   const namespace = loaded?.fromFile ? loaded.config.namespace : (suggestNamespace(suggestProjectName(root)) ?? "APP");
   checks.push(checkAgents(root, version, namespace));
   if (checked) {
@@ -219,7 +203,7 @@ async function diagnose(
     checks.push(skipped("monitoring", "Skipped: the configuration is invalid"));
     checks.push(skipped("framework", "Skipped: the configuration is invalid"));
   }
-  return { loaded, checks, scan: checked?.scan, checkResult: checked?.result ?? null };
+  return { loaded, checks, scan: checked?.scan, checkResult: checked?.result ?? null, runner };
 }
 
 function skipped(id: DoctorCheckId, message: string): DoctorCheck {
@@ -228,7 +212,7 @@ function skipped(id: DoctorCheckId, message: string): DoctorCheck {
 
 // ---------------------------------------------------------------- config
 
-function checkConfig(root: string, version: string): { check: DoctorCheck; loaded: LoadedConfig | null } {
+function checkConfig(root: string, version: string, runner: string): { check: DoctorCheck; loaded: LoadedConfig | null } {
   let loaded: LoadedConfig;
   try {
     loaded = loadConfig(root);
@@ -241,7 +225,7 @@ function checkConfig(root: string, version: string): { check: DoctorCheck; loade
         status: "fail",
         message: err.message,
         details: err.details,
-        fix: { action: "fix-config", command: null, autoFixable: false, instructions: `Fix ${CONFIG_FILE} as the details say (each line names the field and the allowed values), then run doctor again.`, docs: docsUrl(version, "configuration.md") },
+        fix: { action: "fix-config", command: null, autoFixable: false, instructions: `Fix ${CONFIG_FILE} as the details say (each line names the field and the allowed values), then run \`${formatCliCommand(runner, "doctor")}\` again.`, docs: docsUrl(version, "configuration.md") },
       },
     };
   }
@@ -255,9 +239,9 @@ function checkConfig(root: string, version: string): { check: DoctorCheck; loade
         details: [],
         fix: {
           action: "create-config",
-          command: formatCliCmd(root, "init --namespace <NAMESPACE> --json"),
+          command: formatCliJsonCommand(runner, "init --namespace <NAMESPACE>"),
           autoFixable: false,
-          instructions: `Run \`${formatCliCmd(root, "init --namespace <NAMESPACE>")}\` with a short upper-case namespace for this project (ask the owner if there is no obvious one), then commit callsign.config.json.`,
+          instructions: `Run \`${formatCliCommand(runner, "init --namespace <NAMESPACE>")}\` with a short upper-case namespace for this project (ask the owner if there is no obvious one), then commit callsign.config.json.`,
           docs: docsUrl(version, "configuration.md"),
         },
       },
@@ -585,7 +569,7 @@ function checkRuntime(
 
 // ---------------------------------------------------------------- source and registry
 
-function checkSource(root: string, r: CheckResult): DoctorCheck {
+function checkSource(r: CheckResult, runner: string): DoctorCheck {
   const { identified, filesAnalyzed } = r.summary;
   if (r.ok) {
     return {
@@ -599,42 +583,48 @@ function checkSource(root: string, r: CheckResult): DoctorCheck {
   const byType = new Map<string, number>();
   for (const i of r.issues) byType.set(i.type, (byType.get(i.type) ?? 0) + 1);
   const details = [...byType].map(([type, n]) => `${n} ${type}`);
-  const actions = new Set(r.issues.map((i) => i.fix.action));
-  const allAuto = r.issues.every((i) => i.fix.autoFixable);
+  const doctorActions = DOCTOR_AUTO_FIX_ORDER.filter((a) => r.autoFixActions.includes(a));
+  const allDoctorAuto =
+    r.issues.length > 0 &&
+    r.issues.every((i) => i.fix.autoFixable && (DOCTOR_AUTO_FIX_ORDER as readonly string[]).includes(i.fix.action));
   let fix: DoctorFix;
-  if (allAuto && actions.size === 1 && actions.has("generate")) {
+  if (allDoctorAuto && doctorActions.length === 1 && doctorActions[0] === "generate") {
     fix = {
       action: "generate",
-      command: formatCliCmd(root, "generate --json"),
+      actions: ["generate"],
+      command: formatCliJsonCommand(runner, "generate"),
       autoFixable: true,
-      instructions: `Run \`${formatCliCmd(root, "generate")}\` (or \`${formatCliCmd(root, "doctor --fix")}\`), then commit the source and registry together.`,
+      instructions: `Run \`${formatCliCommand(runner, "generate")}\` (or \`${formatCliCommand(runner, "doctor --fix")}\`), then commit the source and registry together.`,
     };
-  } else if (allAuto && actions.size === 1 && actions.has("prune-baseline")) {
+  } else if (allDoctorAuto && doctorActions.length === 1 && doctorActions[0] === "prune-baseline") {
     fix = {
       action: "prune-baseline",
-      command: formatCliCmd(root, "baseline --prune --json"),
+      actions: ["prune-baseline"],
+      command: formatCliJsonCommand(runner, "baseline --prune"),
       autoFixable: true,
-      instructions: `Run \`${formatCliCmd(root, "baseline --prune")}\` (or \`${formatCliCmd(root, "doctor --fix")}\`), then commit the baseline.`,
+      instructions: `Run \`${formatCliCommand(runner, "baseline --prune")}\` (or \`${formatCliCommand(runner, "doctor --fix")}\`), then commit the baseline.`,
     };
-  } else if (allAuto) {
+  } else if (allDoctorAuto && doctorActions.length > 1) {
+    const sequence = doctorActions.map((a) => formatAutoFixCommand(a, runner)).join(" && ");
     fix = {
       action: "fix-check-issues",
-      command: formatCliCmd(root, "check --fix --json"),
+      actions: doctorActions,
+      command: formatCliJsonCommand(runner, "check --fix"),
       autoFixable: true,
-      instructions: `Run \`${formatCliCmd(root, "check --fix")}\` (or \`${formatCliCmd(root, "doctor --fix")}\`) to apply all safe fixes, then commit the updated files.`,
+      instructions: `Run \`${formatCliCommand(runner, "check --fix")}\` (or \`${formatCliCommand(runner, "doctor --fix")}\`) to apply all safe fixes (\`${sequence}\`), then commit the updated files.`,
     };
   } else {
     fix = {
       action: "fix-check-issues",
-      command: formatCliCmd(root, "check --json"),
+      command: formatCliJsonCommand(runner, "check"),
       autoFixable: false,
-      instructions: `Run \`${formatCliCmd(root, "check --json")}\` and follow each issue's fix. Some need a person or agent to edit a file first.`,
+      instructions: `Run \`${formatCliJsonCommand(runner, "check")}\` and follow each issue's fix. Some need a person or agent to edit a file first.`,
     };
   }
   return { id: "check", status: "fail", message: `callsign check fails with ${r.issues.length} issues`, details, fix };
 }
 
-function checkAmbiguous(root: string, r: CheckResult): DoctorCheck {
+function checkAmbiguous(r: CheckResult, runner: string): DoctorCheck {
   const n = r.summary.ambiguous;
   if (n === 0) return { id: "ambiguous", status: "pass", message: "No ambiguous error locations", details: [], fix: null };
   if (r.enforcement === "default") {
@@ -642,12 +632,13 @@ function checkAmbiguous(root: string, r: CheckResult): DoctorCheck {
       id: "ambiguous",
       status: "warn",
       message: `${n} ambiguous error locations are not enforced`,
-      details: [`Callsign cannot prove these create errors, so they have no code and check does not fail on them. See \`${formatCliCmd(root, "scan")}\`.`],
+      details: [`Callsign cannot prove these create errors, so they have no code and check does not fail on them. See \`${formatCliCommand(runner, "scan")}\`.`],
       fix: {
         action: "choose-enforcement",
         command: null,
         autoFixable: false,
-        instructions: `Make them provable (import the class or factory directly, or add the package to packageErrors), add \`// callsign-track\` on the line above and run \`${formatCliCmd(root, "generate")}\`, or mark them \`// callsign-ignore\`; or ask the project owner whether to set "enforcement": "strict" or "baseline" (then run \`${formatCliCmd(root, "baseline")}\`) in callsign.config.json.`,
+        instructions:
+          `Make them provable (import the class or factory directly, or add the package to packageErrors), add \`// callsign-track\` on the line above and run \`${formatCliCommand(runner, "generate")}\`, or mark them \`// callsign-ignore\`; or ask the project owner whether to set "enforcement": "strict" or "baseline" (then run \`${formatCliCommand(runner, "baseline")}\`) in callsign.config.json.`,
       },
     };
   }
@@ -662,7 +653,7 @@ function checkAmbiguous(root: string, r: CheckResult): DoctorCheck {
 }
 
 /** Reference integrity of failure annotations. It never claims that a person sees a code. */
-function checkExposure(root: string, r: ExposureReport): DoctorCheck {
+function checkExposure(r: ExposureReport, runner: string): DoctorCheck {
   const n = r.summary.failureAnnotations;
   const incomplete = r.problems.length > 0;
   if (n === 0 && !incomplete) return { id: "exposure", status: "skip", message: "No failure annotations (// callsign:failure) to check", details: [], fix: null };
@@ -670,97 +661,20 @@ function checkExposure(root: string, r: ExposureReport): DoctorCheck {
   const details = [`Source check only; visibility is unverified. Covers failure annotations, not every error.`, `${s.referenced} write their code in their function, ${s["not-referenced"]} do not, ${s.ambiguous} unclear, ${s["stale-reference"]} stale, ${s.unassigned} without a code`];
   if (incomplete) details.unshift(`Incomplete: ${r.problems.length} file(s) could not be read or parsed (${r.problems.map((p) => p.file).join(", ")}), so their annotations were not checked`);
   for (const dg of r.diagnostics) details.push(`${dg.file}:${dg.line}: ${dg.message}`);
-  if (incomplete) return { id: "exposure", status: "warn", message: `Exposure analysis is incomplete: ${r.problems.length} file(s) could not be parsed`, details, fix: { action: "fix-check-issues", command: formatCliCmd(root, "exposure --json"), autoFixable: false, instructions: `Fix the syntax errors in the listed files, then run \`${formatCliCmd(root, "exposure")}\` again.` } };
+  if (incomplete) return { id: "exposure", status: "warn", message: `Exposure analysis is incomplete: ${r.problems.length} file(s) could not be parsed`, details, fix: { action: "fix-check-issues", command: formatCliJsonCommand(runner, "exposure"), autoFixable: false, instructions: `Fix the syntax errors in the listed files, then run \`${formatCliCommand(runner, "exposure")}\` again.` } };
   if (r.summary.violations === 0 && r.summary.warnings === 0 && r.diagnostics.length === 0) return { id: "exposure", status: "pass", message: `${n} failure annotations have consistent code references`, details, fix: null };
   return {
     id: "exposure",
     status: "warn",
     message: `${r.summary.violations + r.summary.warnings + r.diagnostics.length} note(s) on ${n} failure annotations (code references)`,
     details,
-    fix: { action: "fix-check-issues", command: formatCliCmd(root, "exposure --json"), autoFixable: false, instructions: `Run \`${formatCliCmd(root, "exposure")}\` to see each one with its reason. A stale reference (an older code of the same failure shown instead of the current one) should be fixed; a misspelled intent such as \`[internl]\` is read as unspecified; a missing code is expected for failures marked \`[internal]\`.` },
+    fix: { action: "fix-check-issues", command: formatCliJsonCommand(runner, "exposure"), autoFixable: false, instructions: `Run \`${formatCliCommand(runner, "exposure")}\` to see each one with its reason. A stale reference (an older code of the same failure shown instead of the current one) should be fixed; a misspelled intent such as \`[internl]\` is read as unspecified; a missing code is expected for failures marked \`[internal]\`.` },
   };
 }
-
-// ---------------------------------------------------------------- CI
 
 /** `file` in `dir`, as a path relative to the project root. */
 function shown(root: string, dir: string, file: string): string {
   return toPosix(relative(root, join(dir, file)));
-}
-
-/** CI config files at well-known paths: relative to the project root, and the directory (a repository level) each belongs to. */
-function ciFiles(root: string): { file: string; dir: string }[] {
-  const files: { file: string; dir: string }[] = [];
-  for (const dir of upToRepoRoot(root)) {
-    const workflows = join(dir, ".github", "workflows");
-    if (isDirectory(workflows)) {
-      for (const f of readdirSync(workflows)) if (/\.ya?ml$/.test(f)) files.push({ file: shown(root, dir, `.github/workflows/${f}`), dir });
-    }
-    for (const f of [".gitlab-ci.yml", ".circleci/config.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "Jenkinsfile", ".buildkite/pipeline.yml"]) {
-      if (existsSync(join(dir, f))) files.push({ file: shown(root, dir, f), dir });
-    }
-  }
-  return files;
-}
-
-/** The project's package.json scripts, and the workspace root's when the project is a package below it. */
-function ciProject(root: string, pkg: PackageJson | null): CiProject {
-  const ws = findWorkspace(root);
-  const rootPkg = ws && ws.root !== resolve(root) ? readPackageJson(ws.root) : null;
-  return {
-    root,
-    name: pkg?.name ?? null,
-    own: pkg?.scripts ? { base: root, scripts: pkg.scripts } : null,
-    workspaceRoot: ws && rootPkg?.scripts ? { base: ws.root, scripts: rootPkg.scripts } : null,
-  };
-}
-
-export function checkCi(root: string, pkg: PackageJson | null): DoctorCheck {
-  const files = ciFiles(root);
-  const project = ciProject(root, pkg);
-  const found = files.filter(({ file, dir }) => {
-    const text = readTextFile(join(root, file), (p) => readFileSync(p, "utf8"));
-    return text !== null && new CiCoverage(dir, project).runsCheck(text);
-  });
-  if (found.length > 0) return { id: "ci", status: "pass", message: "CI runs callsign check", details: found.map((f) => f.file), fix: null };
-  return {
-    id: "ci",
-    status: "warn",
-    message: files.length ? "CI does not run callsign check" : "No CI configuration found",
-    details: files.map((f) => f.file),
-    fix: {
-      action: "add-ci-check",
-      command: null,
-      autoFixable: false,
-      instructions: "Add a step that runs the project's local CLI (e.g. `npx --no -- callsign check` or `pnpm exec callsign check`) next to the tests in CI. On GitHub Actions you can use the Callsign action instead: `uses: EvanGribar/Callsign@v<release>`. In a monorepo the step must run for this project (its directory, a `working-directory`, `--cwd` or `--filter`, or the workspace root).",
-    },
-  };
-}
-
-// ---------------------------------------------------------------- agent instructions
-
-export function checkAgents(root: string, version: string, namespace?: string): DoctorCheck {
-  const candidates = upToRepoRoot(root).flatMap((dir) =>
-    ["AGENTS.md", "CLAUDE.md"].filter((f) => readTextFile(join(dir, f), (p) => readFileSync(p, "utf8")) !== null).map((f) => shown(root, dir, f)),
-  );
-  const found = candidates.filter((f) => AGENTS_HEADING.test(readTextFile(join(root, f), (p) => readFileSync(p, "utf8")) ?? ""));
-  if (found.length > 0) return { id: "agents", status: "pass", message: "Agent instructions found", details: found, fix: null };
-  const target = candidates[0] ?? "AGENTS.md";
-  const { runner } = detectCliRunner(root);
-  const ns = namespace ?? suggestNamespace(suggestProjectName(root)) ?? "APP";
-  return {
-    id: "agents",
-    status: "warn",
-    message: candidates.length ? `${candidates.join(" and ")} ${candidates.length === 1 ? "has" : "have"} no "Error codes (Callsign)" section` : "No AGENTS.md or CLAUDE.md with Callsign instructions",
-    details: [],
-    fix: {
-      action: "add-agent-instructions",
-      command: null,
-      autoFixable: false,
-      instructions: `Run \`${runner} setup --ci none\` to add the \`## Error codes (Callsign)\` section to ${target} (namespace ${ns}), or add it by hand so agents use \`${runner} context <code> --json\` (or \`inspect\` on CLI <=0.5.0) to look up codes, never hand-write Callsign error codes, and run \`${runner} check --json\` (and \`generate --json\` if needed) before finishing.`,
-      docs: docsUrl(version, "agents.md"),
-    },
-  };
 }
 
 // ---------------------------------------------------------------- monitoring
